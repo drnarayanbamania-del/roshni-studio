@@ -1525,7 +1525,9 @@ app.post(
       for (const f of fs.readdirSync(IG_TEMP_DIR)) {
         const fp = path.join(IG_TEMP_DIR, f);
         try {
-          if (Date.now() - fs.statSync(fp).mtimeMs > 2 * 60 * 60 * 1000) fs.unlinkSync(fp);
+          // Keep media files that a pending scheduled post still needs.
+          if (isMediaReferencedBySchedule(f)) continue;
+          if (Date.now() - fs.statSync(fp).mtimeMs > 7 * 24 * 60 * 60 * 1000) fs.unlinkSync(fp);
         } catch {
           // Ignore cleanup errors.
         }
@@ -1557,6 +1559,113 @@ app.get("/api/instagram/media/:file", (req, res) => {
   fs.createReadStream(fp).pipe(res);
 });
 
+type InstagramPublishInput = {
+  token: string;
+  igUserId: string;
+  kind: "photo" | "reel";
+  mediaUrl: string;
+  caption: string;
+  altText: string;
+  shareToFeed: boolean;
+};
+
+/** Creates the container, waits for processing and publishes it to Instagram. */
+async function publishInstagramMedia(input: InstagramPublishInput): Promise<{ id: string; permalink: string }> {
+  const { token, kind, mediaUrl: cleanMedia, caption: cleanCaption, altText: cleanAlt, shareToFeed } = input;
+  const isReel = kind === "reel";
+  const authHeaders = { Authorization: `Bearer ${token}` };
+
+  let igUserId = String(input.igUserId || "").trim();
+  if (!igUserId) {
+    const meRes = await fetch(`${IG_GRAPH_BASE}/me?fields=user_id,username`, {
+      headers: authHeaders,
+      signal: AbortSignal.timeout(20_000),
+    });
+    const me = await meRes.json().catch(() => ({} as any));
+    if (!meRes.ok || !(me?.user_id || me?.id)) {
+      throw new Error(me?.error?.message || "Could not read the Instagram account for this token.");
+    }
+    igUserId = String(me.user_id || me.id);
+  }
+
+  // 1. Create the media container.
+  const containerParams = new URLSearchParams();
+  if (isReel) {
+    containerParams.set("media_type", "REELS");
+    containerParams.set("video_url", cleanMedia);
+    containerParams.set("share_to_feed", String(Boolean(shareToFeed)));
+    if (cleanCaption) containerParams.set("caption", cleanCaption);
+  } else {
+    containerParams.set("image_url", cleanMedia);
+    if (cleanCaption) containerParams.set("caption", cleanCaption);
+    if (cleanAlt) containerParams.set("alt_text", cleanAlt);
+  }
+  const createRes = await fetch(`${IG_GRAPH_BASE}/${igUserId}/media`, {
+    method: "POST",
+    headers: { ...authHeaders, "Content-Type": "application/x-www-form-urlencoded" },
+    body: containerParams,
+    signal: AbortSignal.timeout(60_000),
+  });
+  const created = await createRes.json().catch(() => ({} as any));
+  const containerId = created?.id;
+  if (!createRes.ok || !containerId) {
+    throw new Error(created?.error?.message || "Instagram refused to create the media container.");
+  }
+
+  // 2. Wait until Instagram finishes processing the container.
+  let statusCode = "";
+  let statusMessage = "";
+  const deadline = Date.now() + (isReel ? 110_000 : 30_000);
+  while (Date.now() < deadline) {
+    const stRes = await fetch(`${IG_GRAPH_BASE}/${containerId}?fields=status_code,status`, {
+      headers: authHeaders,
+      signal: AbortSignal.timeout(15_000),
+    });
+    const st = await stRes.json().catch(() => ({} as any));
+    statusCode = String(st?.status_code || "");
+    statusMessage = String(st?.status || "");
+    if (statusCode === "FINISHED") break;
+    if (statusCode === "ERROR" || statusCode === "EXPIRED") {
+      throw new Error(statusMessage || `Instagram could not process the ${isReel ? "video" : "photo"}.`);
+    }
+    if (!stRes.ok) {
+      throw new Error(st?.error?.message || "Could not check the Instagram upload status.");
+    }
+    await new Promise((resolve) => setTimeout(resolve, 3000));
+  }
+  if (statusCode !== "FINISHED") {
+    throw new Error("Instagram is still processing the upload. Wait a minute and try again.");
+  }
+
+  // 3. Publish the container.
+  const pubRes = await fetch(`${IG_GRAPH_BASE}/${igUserId}/media_publish`, {
+    method: "POST",
+    headers: { ...authHeaders, "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ creation_id: String(containerId) }),
+    signal: AbortSignal.timeout(60_000),
+  });
+  const pub = await pubRes.json().catch(() => ({} as any));
+  const mediaId = pub?.id;
+  if (!pubRes.ok || !mediaId) {
+    throw new Error(pub?.error?.message || "Instagram could not publish the post.");
+  }
+
+  // 4. Read the public post link (best effort).
+  let permalink = "";
+  try {
+    const plRes = await fetch(`${IG_GRAPH_BASE}/${mediaId}?fields=permalink`, {
+      headers: authHeaders,
+      signal: AbortSignal.timeout(10_000),
+    });
+    const pl = await plRes.json().catch(() => ({} as any));
+    if (plRes.ok && typeof pl?.permalink === "string") permalink = pl.permalink;
+  } catch {
+    // Permalink is optional.
+  }
+
+  return { id: String(mediaId), permalink };
+}
+
 app.post("/api/instagram/publish", async (req, res) => {
   try {
     const {
@@ -1578,108 +1687,261 @@ app.post("/api/instagram/publish", async (req, res) => {
       res.status(400).json({ error: "A public HTTPS media URL is required. Upload the file first." });
       return;
     }
-    const cleanCaption = String(caption || "").slice(0, 2200);
-    const cleanAlt = String(altText || "")
-      .replace(/[<>]/g, "")
-      .trim()
-      .slice(0, 1000);
-    const isReel = kind === "reel";
-    const authHeaders = { Authorization: `Bearer ${token}` };
-
-    let igUserId = String(rawUserId || "").trim();
-    if (!igUserId) {
-      const meRes = await fetch(`${IG_GRAPH_BASE}/me?fields=user_id,username`, {
-        headers: authHeaders,
-        signal: AbortSignal.timeout(20_000),
-      });
-      const me = await meRes.json().catch(() => ({} as any));
-      if (!meRes.ok || !(me?.user_id || me?.id)) {
-        throw new Error(me?.error?.message || "Could not read the Instagram account for this token.");
-      }
-      igUserId = String(me.user_id || me.id);
-    }
-
-    // 1. Create the media container.
-    const containerParams = new URLSearchParams();
-    if (isReel) {
-      containerParams.set("media_type", "REELS");
-      containerParams.set("video_url", cleanMedia);
-      containerParams.set("share_to_feed", String(Boolean(shareToFeed)));
-      if (cleanCaption) containerParams.set("caption", cleanCaption);
-    } else {
-      containerParams.set("image_url", cleanMedia);
-      if (cleanCaption) containerParams.set("caption", cleanCaption);
-      if (cleanAlt) containerParams.set("alt_text", cleanAlt);
-    }
-    const createRes = await fetch(`${IG_GRAPH_BASE}/${igUserId}/media`, {
-      method: "POST",
-      headers: { ...authHeaders, "Content-Type": "application/x-www-form-urlencoded" },
-      body: containerParams,
-      signal: AbortSignal.timeout(60_000),
+    const result = await publishInstagramMedia({
+      token,
+      igUserId: String(rawUserId || "").trim(),
+      kind: kind === "reel" ? "reel" : "photo",
+      mediaUrl: cleanMedia,
+      caption: String(caption || "").slice(0, 2200),
+      altText: String(altText || "").replace(/[<>]/g, "").trim().slice(0, 1000),
+      shareToFeed: Boolean(shareToFeed),
     });
-    const created = await createRes.json().catch(() => ({} as any));
-    const containerId = created?.id;
-    if (!createRes.ok || !containerId) {
-      throw new Error(created?.error?.message || "Instagram refused to create the media container.");
-    }
-
-    // 2. Wait until Instagram finishes processing the container.
-    let statusCode = "";
-    let statusMessage = "";
-    const deadline = Date.now() + (isReel ? 110_000 : 30_000);
-    while (Date.now() < deadline) {
-      const stRes = await fetch(`${IG_GRAPH_BASE}/${containerId}?fields=status_code,status`, {
-        headers: authHeaders,
-        signal: AbortSignal.timeout(15_000),
-      });
-      const st = await stRes.json().catch(() => ({} as any));
-      statusCode = String(st?.status_code || "");
-      statusMessage = String(st?.status || "");
-      if (statusCode === "FINISHED") break;
-      if (statusCode === "ERROR" || statusCode === "EXPIRED") {
-        throw new Error(statusMessage || `Instagram could not process the ${isReel ? "video" : "photo"}.`);
-      }
-      if (!stRes.ok) {
-        throw new Error(st?.error?.message || "Could not check the Instagram upload status.");
-      }
-      await new Promise((resolve) => setTimeout(resolve, 3000));
-    }
-    if (statusCode !== "FINISHED") {
-      throw new Error("Instagram is still processing the upload. Wait a minute and try again.");
-    }
-
-    // 3. Publish the container.
-    const pubRes = await fetch(`${IG_GRAPH_BASE}/${igUserId}/media_publish`, {
-      method: "POST",
-      headers: { ...authHeaders, "Content-Type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({ creation_id: String(containerId) }),
-      signal: AbortSignal.timeout(60_000),
-    });
-    const pub = await pubRes.json().catch(() => ({} as any));
-    const mediaId = pub?.id;
-    if (!pubRes.ok || !mediaId) {
-      throw new Error(pub?.error?.message || "Instagram could not publish the post.");
-    }
-
-    // 4. Read the public post link (best effort).
-    let permalink = "";
-    try {
-      const plRes = await fetch(`${IG_GRAPH_BASE}/${mediaId}?fields=permalink`, {
-        headers: authHeaders,
-        signal: AbortSignal.timeout(10_000),
-      });
-      const pl = await plRes.json().catch(() => ({} as any));
-      if (plRes.ok && typeof pl?.permalink === "string") permalink = pl.permalink;
-    } catch {
-      // Permalink is optional.
-    }
-
-    res.json({ id: String(mediaId), permalink });
+    res.json(result);
   } catch (error) {
     logServerError("instagram publish error", error);
     const message = error instanceof Error ? error.message : "Instagram publish failed.";
     res.status(502).json({ error: message.slice(0, 300) });
   }
+});
+
+/* --------------------------- Instagram schedule queue --------------------------- */
+// Scheduled posts are stored on the server (data/instagram-schedules.json) so they
+// can publish even when the app is closed. A 30-second loop publishes due posts.
+const IG_SCHEDULE_FILE = path.join(process.cwd(), "data", "instagram-schedules.json");
+const IG_SCHEDULE_MAX_DAYS = 35;
+const IG_SCHEDULE_MAX_PENDING = 30;
+const IG_SCHEDULE_TICK_MS = 30_000;
+
+type InstagramScheduleJob = {
+  id: string;
+  createdAt: string;
+  publishAt: string;
+  kind: "photo" | "reel";
+  mediaUrl: string;
+  caption: string;
+  altText: string;
+  shareToFeed: boolean;
+  token: string;
+  igUserId: string;
+  status: "scheduled" | "publishing" | "published" | "failed";
+  result?: { id: string; permalink: string };
+  error?: string;
+  publishedAt?: string;
+};
+
+let igScheduleJobs: InstagramScheduleJob[] = [];
+let igScheduleLoaded = false;
+let igScheduleBusy = false;
+
+function loadInstagramSchedules(): InstagramScheduleJob[] {
+  if (igScheduleLoaded) return igScheduleJobs;
+  igScheduleLoaded = true;
+  try {
+    if (fs.existsSync(IG_SCHEDULE_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(IG_SCHEDULE_FILE, "utf-8"));
+      if (Array.isArray(parsed)) {
+        igScheduleJobs = parsed.filter(
+          (j) => j && typeof j.id === "string" && typeof j.publishAt === "string" && typeof j.status === "string",
+        );
+      }
+    }
+  } catch (err) {
+    console.warn("[Instagram scheduler] could not read saved schedules:", err instanceof Error ? err.message : err);
+    igScheduleJobs = [];
+  }
+  return igScheduleJobs;
+}
+
+function saveInstagramSchedules(): void {
+  try {
+    fs.mkdirSync(path.dirname(IG_SCHEDULE_FILE), { recursive: true });
+    const tmp = `${IG_SCHEDULE_FILE}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(igScheduleJobs, null, 2));
+    fs.renameSync(tmp, IG_SCHEDULE_FILE);
+  } catch (err) {
+    console.warn("[Instagram scheduler] could not save schedules:", err instanceof Error ? err.message : err);
+  }
+}
+
+function publicSchedule(job: InstagramScheduleJob) {
+  const { token: _token, ...rest } = job;
+  return rest;
+}
+
+// Upload cleanup must keep media files that a pending schedule still needs.
+function isMediaReferencedBySchedule(fileName: string): boolean {
+  return loadInstagramSchedules().some(
+    (j) =>
+      (j.status === "scheduled" || j.status === "publishing") &&
+      typeof j.mediaUrl === "string" &&
+      j.mediaUrl.includes(`/api/instagram/media/${fileName}`),
+  );
+}
+
+async function runDueInstagramSchedules(): Promise<void> {
+  if (igScheduleBusy) return;
+  igScheduleBusy = true;
+  try {
+    const jobs = loadInstagramSchedules();
+    const now = Date.now();
+    const due = jobs
+      .filter((j) => j.status === "scheduled" && Date.parse(j.publishAt) <= now)
+      .sort((a, b) => Date.parse(a.publishAt) - Date.parse(b.publishAt));
+    for (const job of due) {
+      job.status = "publishing";
+      saveInstagramSchedules();
+      try {
+        const result = await publishInstagramMedia({
+          token: job.token,
+          igUserId: job.igUserId,
+          kind: job.kind,
+          mediaUrl: job.mediaUrl,
+          caption: job.caption,
+          altText: job.altText,
+          shareToFeed: job.shareToFeed,
+        });
+        job.status = "published";
+        job.result = result;
+        job.publishedAt = new Date().toISOString();
+        job.error = undefined;
+        console.log(`[Instagram scheduler] published scheduled post ${job.id}`);
+      } catch (err) {
+        job.status = "failed";
+        job.error = (err instanceof Error ? err.message : "Instagram publish failed.").slice(0, 300);
+        console.warn(`[Instagram scheduler] scheduled post ${job.id} failed: ${job.error}`);
+      }
+      saveInstagramSchedules();
+    }
+    // Keep finished jobs for 30 days, then prune them.
+    const cutoff = now - 30 * 24 * 60 * 60 * 1000;
+    const before = jobs.length;
+    igScheduleJobs = jobs.filter(
+      (j) => !((j.status === "published" || j.status === "failed") && Date.parse(j.publishedAt || j.publishAt) < cutoff),
+    );
+    if (igScheduleJobs.length !== before) saveInstagramSchedules();
+  } finally {
+    igScheduleBusy = false;
+  }
+}
+
+function startInstagramScheduler(): void {
+  loadInstagramSchedules();
+  // Publish anything that became due while the server was down, then check every 30 seconds.
+  void runDueInstagramSchedules();
+  setInterval(() => {
+    void runDueInstagramSchedules();
+  }, IG_SCHEDULE_TICK_MS);
+}
+
+function scheduleTokenFromRequest(req: express.Request): string {
+  const header = String(req.headers.authorization || "").trim();
+  if (header.toLowerCase().startsWith("bearer ")) return header.slice(7).trim();
+  return "";
+}
+
+app.post("/api/instagram/schedule", (req, res) => {
+  try {
+    const {
+      token: rawToken,
+      igUserId = "",
+      kind = "photo",
+      mediaUrl,
+      caption = "",
+      altText = "",
+      shareToFeed = true,
+      publishAt,
+    } = req.body ?? {};
+    const token = String(rawToken || "").trim();
+    if (!token) {
+      res.status(401).json({ error: "Connect your Instagram account first." });
+      return;
+    }
+    const cleanMedia = String(mediaUrl || "").trim();
+    if (!isSafeHttpUrl(cleanMedia) || !cleanMedia.startsWith("https://")) {
+      res.status(400).json({ error: "A public HTTPS media URL is required. Upload the file first." });
+      return;
+    }
+    const cleanCaption = String(caption || "").trim().slice(0, 2200);
+    if (!cleanCaption) {
+      res.status(400).json({ error: "Caption likho." });
+      return;
+    }
+    const when = Date.parse(String(publishAt || ""));
+    if (!when || Number.isNaN(when)) {
+      res.status(400).json({ error: "Publish time sahi nahi hai." });
+      return;
+    }
+    const now = Date.now();
+    if (when < now - 60_000) {
+      res.status(400).json({ error: "Publish time guzar chuka hai. Future time choose karo." });
+      return;
+    }
+    if (when > now + IG_SCHEDULE_MAX_DAYS * 24 * 60 * 60 * 1000) {
+      res.status(400).json({ error: `Schedule sirf ${IG_SCHEDULE_MAX_DAYS} din aage tak kar sakte ho.` });
+      return;
+    }
+    loadInstagramSchedules();
+    const pendingCount = igScheduleJobs.filter((j) => j.status === "scheduled" || j.status === "publishing").length;
+    if (pendingCount >= IG_SCHEDULE_MAX_PENDING) {
+      res.status(400).json({ error: "Schedule queue full hai. Kuch scheduled posts delete karo." });
+      return;
+    }
+    const job: InstagramScheduleJob = {
+      id: crypto.randomUUID(),
+      createdAt: new Date().toISOString(),
+      publishAt: new Date(when).toISOString(),
+      kind: kind === "reel" ? "reel" : "photo",
+      mediaUrl: cleanMedia,
+      caption: cleanCaption,
+      altText: String(altText || "").replace(/[<>]/g, "").trim().slice(0, 1000),
+      shareToFeed: Boolean(shareToFeed),
+      token,
+      igUserId: String(igUserId || "").trim(),
+      status: "scheduled",
+    };
+    igScheduleJobs.push(job);
+    saveInstagramSchedules();
+    res.json({ job: publicSchedule(job) });
+  } catch (error) {
+    logServerError("instagram schedule error", error);
+    const message = error instanceof Error ? error.message : "Could not schedule this post.";
+    res.status(500).json({ error: message.slice(0, 300) });
+  }
+});
+
+app.get("/api/instagram/schedules", (req, res) => {
+  const token = scheduleTokenFromRequest(req);
+  if (!token) {
+    res.status(401).json({ error: "Connect your Instagram account first." });
+    return;
+  }
+  loadInstagramSchedules();
+  const jobs = igScheduleJobs
+    .filter((j) => j.token === token)
+    .sort((a, b) => Date.parse(a.publishAt) - Date.parse(b.publishAt))
+    .map(publicSchedule);
+  res.json({ jobs });
+});
+
+app.delete("/api/instagram/schedules/:id", (req, res) => {
+  const token = scheduleTokenFromRequest(req);
+  if (!token) {
+    res.status(401).json({ error: "Connect your Instagram account first." });
+    return;
+  }
+  loadInstagramSchedules();
+  const job = igScheduleJobs.find((j) => j.id === req.params.id && j.token === token);
+  if (!job) {
+    res.status(404).json({ error: "Scheduled post nahi mila." });
+    return;
+  }
+  if (job.status === "publishing") {
+    res.status(409).json({ error: "Ye post abhi publish ho raha hai, delete nahi ho sakta." });
+    return;
+  }
+  igScheduleJobs = igScheduleJobs.filter((j) => j.id !== job.id);
+  saveInstagramSchedules();
+  res.json({ ok: true });
 });
 
 app.get("/api/health", (_req, res) => {
@@ -1703,6 +1965,8 @@ async function startServer() {
       res.sendFile(path.join(distPath, "index.html"));
     });
   }
+
+  startInstagramScheduler();
 
   app.listen(PORT, "0.0.0.0", () => {
     console.log(`Roshni Studio server running on http://localhost:${PORT}`);

@@ -740,7 +740,11 @@ export default function App() {
         )}
 
         {activeTab === "instagram" && (
-          <InstagramDesk defaultCaption={instagramCaption} onShowToast={showToast} />
+          <InstagramDesk
+            defaultCaption={instagramCaption}
+            defaultBestTime={currentPost.bestTime}
+            onShowToast={showToast}
+          />
         )}
 
         {activeTab === "saved" && (

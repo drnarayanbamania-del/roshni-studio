@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
+  CalendarClock,
   Camera,
   CheckCircle2,
   ExternalLink,
@@ -28,12 +29,44 @@ import {
 
 interface InstagramDeskProps {
   defaultCaption: string;
+  defaultBestTime?: string;
   onShowToast: (message: string) => void;
 }
 
 type PublishMode = "photo" | "reel";
 
-export function InstagramDesk({ defaultCaption, onShowToast }: InstagramDeskProps) {
+type ScheduledJob = {
+  id: string;
+  publishAt: string;
+  kind: PublishMode;
+  caption: string;
+  status: "scheduled" | "publishing" | "published" | "failed";
+  result?: { id: string; permalink: string };
+  error?: string;
+  publishedAt?: string;
+};
+
+/** Next occurrence of the post's best time (e.g. "12:30 PM – 2:00 PM IST") as datetime-local value. */
+function nextBestTimeValue(bestTime?: string): string {
+  const toLocalInput = (d: Date) => {
+    const pad = (n: number) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  };
+  const match = /(\d{1,2})(?::(\d{2}))?\s*(am|pm)/i.exec(bestTime || "");
+  const now = new Date();
+  if (match) {
+    let hour = Number(match[1]) % 12;
+    if (/pm/i.test(match[3])) hour += 12;
+    const minute = Number(match[2] || 0);
+    const candidate = new Date(now);
+    candidate.setHours(hour, minute, 0, 0);
+    if (candidate.getTime() <= now.getTime() + 5 * 60 * 1000) candidate.setDate(candidate.getDate() + 1);
+    return toLocalInput(candidate);
+  }
+  return toLocalInput(new Date(now.getTime() + 60 * 60 * 1000));
+}
+
+export function InstagramDesk({ defaultCaption, defaultBestTime, onShowToast }: InstagramDeskProps) {
   const [connection, setConnection] = useState<InstagramConnection | null>(() =>
     readInstagramConnection(),
   );
@@ -58,6 +91,10 @@ export function InstagramDesk({ defaultCaption, onShowToast }: InstagramDeskProp
   const [stage, setStage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<{ id: string; permalink: string } | null>(null);
+  const [publishAt, setPublishAt] = useState(() => nextBestTimeValue(defaultBestTime));
+  const [scheduledJobs, setScheduledJobs] = useState<ScheduledJob[]>([]);
+  const [jobsLoading, setJobsLoading] = useState(false);
+  const [jobsError, setJobsError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const busy = stage !== null;
@@ -197,48 +234,53 @@ export function InstagramDesk({ defaultCaption, onShowToast }: InstagramDeskProp
     if (fileInputRef.current) fileInputRef.current.value = "";
   };
 
-  const handlePublish = async () => {
-    setError(null);
-    setResult(null);
+  const validateComposer = () => {
     if (!connection?.token) {
       setError("Pehle Instagram account connect karo.");
-      return;
+      return false;
     }
     if (!caption.trim()) {
       setError("Caption likho ya 'Use today's caption' dabao.");
-      return;
+      return false;
     }
-    try {
-      let mediaUrl = "";
-      if (file) {
-        let blob: Blob = file;
-        let contentType = file.type;
-        if (mode === "photo") {
-          setStage("Preparing your photo (JPEG)...");
-          blob = await prepareInstagramPhoto(file);
-          contentType = "image/jpeg";
-        }
-        setStage("Uploading media...");
-        const upRes = await apiFetch("/api/instagram/upload", {
-          method: "POST",
-          headers: { "Content-Type": contentType },
-          body: blob,
-        });
-        const upData = await upRes.json().catch(() => ({}));
-        if (!upRes.ok || !upData.url) {
-          throw new Error(upData.error || "Media upload failed. Try again.");
-        }
-        mediaUrl = String(upData.url);
-      } else if (mode === "reel" && videoUrl.trim()) {
-        mediaUrl = videoUrl.trim();
-      } else {
-        throw new Error(
-          mode === "photo"
-            ? "Photo choose karo jo post karni hai."
-            : "Reel ke liye video file choose karo ya public video URL paste karo.",
-        );
-      }
+    return true;
+  };
 
+  const uploadMediaForPublish = async (): Promise<string> => {
+    if (file) {
+      let blob: Blob = file;
+      let contentType = file.type;
+      if (mode === "photo") {
+        setStage("Preparing your photo (JPEG)...");
+        blob = await prepareInstagramPhoto(file);
+        contentType = "image/jpeg";
+      }
+      setStage("Uploading media...");
+      const upRes = await apiFetch("/api/instagram/upload", {
+        method: "POST",
+        headers: { "Content-Type": contentType },
+        body: blob,
+      });
+      const upData = await upRes.json().catch(() => ({}));
+      if (!upRes.ok || !upData.url) {
+        throw new Error(upData.error || "Media upload failed. Try again.");
+      }
+      return String(upData.url);
+    }
+    if (mode === "reel" && videoUrl.trim()) return videoUrl.trim();
+    throw new Error(
+      mode === "photo"
+        ? "Photo choose karo jo post karni hai."
+        : "Reel ke liye video file choose karo ya public video URL paste karo.",
+    );
+  };
+
+  const handlePublish = async () => {
+    setError(null);
+    setResult(null);
+    if (!validateComposer()) return;
+    try {
+      const mediaUrl = await uploadMediaForPublish();
       setStage(
         mode === "photo"
           ? "Publishing photo to Instagram..."
@@ -248,8 +290,8 @@ export function InstagramDesk({ defaultCaption, onShowToast }: InstagramDeskProp
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          token: connection.token,
-          igUserId: connection.userId,
+          token: connection?.token,
+          igUserId: connection?.userId || "",
           kind: mode,
           mediaUrl,
           caption: caption.trim(),
@@ -269,6 +311,100 @@ export function InstagramDesk({ defaultCaption, onShowToast }: InstagramDeskProp
       setStage(null);
     }
   };
+
+  const loadScheduledJobs = async (token: string) => {
+    if (!token) return;
+    setJobsLoading(true);
+    setJobsError(null);
+    try {
+      const res = await apiFetch("/api/instagram/schedules", {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.error) throw new Error(data.error || "Scheduled posts load nahi hue.");
+      setScheduledJobs(Array.isArray(data.jobs) ? data.jobs : []);
+    } catch (err) {
+      setJobsError(err instanceof Error ? err.message : "Scheduled posts load nahi hue.");
+    } finally {
+      setJobsLoading(false);
+    }
+  };
+
+  const handleSchedule = async () => {
+    setError(null);
+    setResult(null);
+    if (!validateComposer()) return;
+    if (!publishAt) {
+      setError("Schedule ke liye date aur time choose karo.");
+      return;
+    }
+    const when = new Date(publishAt);
+    if (Number.isNaN(when.getTime())) {
+      setError("Schedule time sahi nahi hai.");
+      return;
+    }
+    if (when.getTime() <= Date.now() + 60_000) {
+      setError("Schedule ka time abhi se aage choose karo.");
+      return;
+    }
+    try {
+      const mediaUrl = await uploadMediaForPublish();
+      setStage("Scheduling your post...");
+      const res = await apiFetch("/api/instagram/schedule", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          token: connection?.token,
+          igUserId: connection?.userId || "",
+          kind: mode,
+          mediaUrl,
+          caption: caption.trim(),
+          altText: mode === "photo" ? altText.trim() : "",
+          shareToFeed,
+          publishAt: when.toISOString(),
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.error) throw new Error(data.error || "Schedule nahi ho paaya.");
+      onShowToast(
+        `Scheduled for ${when.toLocaleString("en-IN", { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" })}`,
+      );
+      if (connection?.token) await loadScheduledJobs(connection.token);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Schedule nahi ho paaya.");
+    } finally {
+      setStage(null);
+    }
+  };
+
+  const handleCancelSchedule = async (id: string) => {
+    if (!connection?.token) return;
+    try {
+      const res = await apiFetch(`/api/instagram/schedules/${id}`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${connection.token}` },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.error) throw new Error(data.error || "Delete nahi hua.");
+      onShowToast("Scheduled post cancelled");
+      await loadScheduledJobs(connection.token);
+    } catch (err) {
+      setJobsError(err instanceof Error ? err.message : "Delete nahi hua.");
+    }
+  };
+
+  useEffect(() => {
+    if (!connection?.token) {
+      setScheduledJobs([]);
+      return;
+    }
+    void loadScheduledJobs(connection.token);
+    const timer = window.setInterval(() => {
+      if (connection?.token) void loadScheduledJobs(connection.token);
+    }, 60_000);
+    return () => window.clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [connection?.token]);
 
   return (
     <section className="space-y-6">
@@ -604,6 +740,42 @@ export function InstagramDesk({ defaultCaption, onShowToast }: InstagramDeskProp
           </div>
         )}
 
+        <div className="rounded-2xl border border-[#16131a]/8 bg-white/60 p-4 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <label className="text-xs font-semibold uppercase tracking-[0.12em] text-[#8b8592]">
+              Best time par auto-schedule
+            </label>
+            <button
+              type="button"
+              onClick={() => setPublishAt(nextBestTimeValue(defaultBestTime))}
+              className="text-xs font-semibold text-[#c83254] hover:underline cursor-pointer"
+            >
+              Best time bharo
+            </button>
+          </div>
+          <div className="flex flex-wrap items-end gap-2">
+            <input
+              type="datetime-local"
+              value={publishAt}
+              onChange={(e) => setPublishAt(e.target.value)}
+              className="studio-field rounded-xl px-4 py-2.5 text-sm text-[#16131a]"
+            />
+            <button
+              type="button"
+              onClick={handleSchedule}
+              disabled={busy || !connection}
+              className="studio-btn-ghost inline-flex items-center gap-2 rounded-full px-4 py-2.5 text-sm font-semibold disabled:opacity-60 cursor-pointer"
+            >
+              <CalendarClock className="w-4 h-4" />
+              {mode === "photo" ? "Schedule Photo" : "Schedule Reel"}
+            </button>
+          </div>
+          <p className="text-[11px] text-[#8b8592]">
+            Server is time par khud publish karega — app band ho to bhi chalta rahega (server online hona
+            chahiye).
+          </p>
+        </div>
+
         <div className="flex flex-wrap items-center gap-3">
           <button
             type="button"
@@ -619,6 +791,95 @@ export function InstagramDesk({ defaultCaption, onShowToast }: InstagramDeskProp
           </span>
         </div>
       </div>
+
+      {connection && (
+        <div className="studio-card p-6 md:p-8 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <p className="studio-eyebrow">Queue</p>
+              <h2 className="font-display text-2xl font-semibold text-[#16131a]">Scheduled Posts</h2>
+            </div>
+            <button
+              type="button"
+              onClick={() => connection?.token && loadScheduledJobs(connection.token)}
+              disabled={jobsLoading}
+              className="studio-btn-ghost inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-xs font-semibold disabled:opacity-60 cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              {jobsLoading ? "Loading..." : "Refresh"}
+            </button>
+          </div>
+          {jobsError && <p className="text-xs font-medium text-red-700">{jobsError}</p>}
+          {scheduledJobs.length === 0 && !jobsError && (
+            <p className="text-sm text-[#615c69]">Abhi koi scheduled post nahi hai.</p>
+          )}
+          <div className="space-y-3">
+            {scheduledJobs.map((job) => {
+              const when = new Date(job.publishAt);
+              const statusLabel: Record<ScheduledJob["status"], string> = {
+                scheduled: "Scheduled",
+                publishing: "Publishing...",
+                published: "Published",
+                failed: "Failed",
+              };
+              const statusClass: Record<ScheduledJob["status"], string> = {
+                scheduled: "bg-[#fff3f5] text-[#8f1d3f] border-[#f1c7cf]",
+                publishing: "bg-amber-50 text-amber-800 border-amber-200",
+                published: "bg-emerald-50 text-emerald-800 border-emerald-200",
+                failed: "bg-red-50 text-red-800 border-red-200",
+              };
+              return (
+                <div
+                  key={job.id}
+                  className="rounded-2xl border border-[#16131a]/8 bg-white/70 p-4 flex flex-wrap items-start justify-between gap-3"
+                >
+                  <div className="min-w-0 space-y-1">
+                    <p className="text-sm font-semibold text-[#16131a]">
+                      {job.kind === "photo" ? "Photo Post" : "Reel"} ·{" "}
+                      {when.toLocaleString("en-IN", {
+                        day: "numeric",
+                        month: "short",
+                        hour: "numeric",
+                        minute: "2-digit",
+                      })}
+                    </p>
+                    <p className="text-xs text-[#615c69] line-clamp-2 break-words">{job.caption}</p>
+                    {job.error && <p className="text-xs text-red-700 break-words">{job.error}</p>}
+                    {job.result?.permalink && (
+                      <a
+                        href={job.result.permalink}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="text-xs font-semibold text-[#c83254] underline inline-flex items-center gap-1"
+                      >
+                        Post kholo
+                        <ExternalLink className="w-3 h-3" />
+                      </a>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <span
+                      className={`text-[11px] font-semibold border rounded-full px-2.5 py-1 ${statusClass[job.status]}`}
+                    >
+                      {statusLabel[job.status]}
+                    </span>
+                    {job.status === "scheduled" && (
+                      <button
+                        type="button"
+                        onClick={() => handleCancelSchedule(job.id)}
+                        className="studio-btn-ghost inline-flex items-center gap-1 rounded-full px-3 py-1.5 text-xs font-semibold cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        Cancel
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
     </section>
   );
 }
