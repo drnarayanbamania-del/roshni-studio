@@ -310,6 +310,8 @@ type TrendResearchResult = {
   brief: string;
   news: string;
   githubTrends: string;
+  youtubeTrends?: string;
+  youtubeNotice?: string;
   sources: TrendSource[];
   checkedAt: string;
   provider: "gemini" | "openrouter";
@@ -335,6 +337,112 @@ function extractGithubSection(brief: string): string {
   const rest = brief.slice(match.index + match[0].length);
   const stop = rest.search(/\n\s*(?:#{1,4}\s*)?(?:\*\*)?(?:[0-9]{1,2}[.)]\s*)?(?:\*\*)?[A-Za-z]/);
   return (stop === -1 ? rest : rest.slice(0, stop)).trim();
+}
+
+type YouTubeVideo = {
+  id: string;
+  title: string;
+  channel: string;
+  url: string;
+  views: number;
+  publishedAt: string;
+};
+
+function formatViewCount(views: number): string {
+  if (views >= 1_000_000) return `${(views / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`;
+  if (views >= 1_000) return `${(views / 1_000).toFixed(1).replace(/\.0$/, "")}K`;
+  return String(views);
+}
+
+/**
+ * Finds real recent popular YouTube videos/Shorts for the niche using the
+ * YouTube Data API v3. Returns real titles, channels, view counts and links.
+ */
+async function runYoutubeVideoSearch(params: {
+  niche: string;
+  format: string;
+  customTopic: string;
+  apiKey: string;
+}): Promise<{ videos: YouTubeVideo[]; text: string; notice?: string }> {
+  const apiKey = (params.apiKey || process.env.YOUTUBE_API_KEY || "").trim();
+  if (!apiKey) {
+    return {
+      videos: [],
+      text: "",
+      notice: "YouTube API key nahi hai. API Settings me YouTube Data API key add karo.",
+    };
+  }
+  const query = [
+    params.niche,
+    params.customTopic,
+    params.format === "Reel" ? "reel shorts" : "shorts",
+    "India",
+  ]
+    .filter(Boolean)
+    .join(" ")
+    .slice(0, 120);
+  try {
+    const publishedAfter = new Date(Date.now() - 21 * 24 * 60 * 60 * 1000).toISOString();
+    const searchParams = new URLSearchParams({
+      part: "snippet",
+      type: "video",
+      q: query,
+      order: "viewCount",
+      videoDuration: "short",
+      regionCode: "IN",
+      publishedAfter,
+      maxResults: "10",
+      key: apiKey,
+    });
+    const sRes = await fetch(`https://www.googleapis.com/youtube/v3/search?${searchParams.toString()}`, {
+      signal: AbortSignal.timeout(20_000),
+    });
+    const sData = await sRes.json().catch(() => ({} as any));
+    if (!sRes.ok) {
+      throw new Error(sData?.error?.message || `YouTube returned HTTP ${sRes.status}`);
+    }
+    const ids: string[] = (Array.isArray(sData?.items) ? sData.items : [])
+      .map((it: any) => String(it?.id?.videoId || ""))
+      .filter(Boolean)
+      .slice(0, 10);
+    if (ids.length === 0) {
+      return { videos: [], text: "", notice: "Is niche ke liye recent YouTube videos nahi mile." };
+    }
+    const vParams = new URLSearchParams({ part: "snippet,statistics", id: ids.join(","), key: apiKey });
+    const vRes = await fetch(`https://www.googleapis.com/youtube/v3/videos?${vParams.toString()}`, {
+      signal: AbortSignal.timeout(20_000),
+    });
+    const vData = await vRes.json().catch(() => ({} as any));
+    if (!vRes.ok) {
+      throw new Error(vData?.error?.message || `YouTube returned HTTP ${vRes.status}`);
+    }
+    const videos: YouTubeVideo[] = (Array.isArray(vData?.items) ? vData.items : [])
+      .map((it: any): YouTubeVideo => ({
+        id: String(it?.id || ""),
+        title: String(it?.snippet?.title || "").slice(0, 140),
+        channel: String(it?.snippet?.channelTitle || "").slice(0, 80),
+        url: `https://www.youtube.com/watch?v=${it?.id || ""}`,
+        views: Number(it?.statistics?.viewCount || 0),
+        publishedAt: String(it?.snippet?.publishedAt || ""),
+      }))
+      .filter((v: YouTubeVideo) => v.id && v.title)
+      .sort((a: YouTubeVideo, b: YouTubeVideo) => b.views - a.views)
+      .slice(0, 8);
+    if (videos.length === 0) return { videos: [], text: "" };
+    const text = videos
+      .map((v, idx) => {
+        const date = v.publishedAt
+          ? new Date(v.publishedAt).toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric" })
+          : "";
+        return `${idx + 1}. ${v.title} — ${v.channel || "YouTube"} — ${formatViewCount(v.views)} views${date ? ` — ${date}` : ""} — ${v.url}`;
+      })
+      .join("\n");
+    return { videos, text };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "YouTube search failed.";
+    console.warn("[YouTube] search failed:", message.slice(0, 200));
+    return { videos: [], text: "", notice: `YouTube search failed: ${message.slice(0, 160)}` };
+  }
 }
 
 /**
@@ -528,6 +636,7 @@ async function runTrendResearch(params: {
   language: string;
   customTopic: string;
   dayLabel: string;
+  youtubeApiKey?: string;
 }): Promise<TrendResearchResult> {
   const year = new Date().getFullYear();
   const monthYear = new Date().toLocaleDateString("en-IN", { month: "long", year: "numeric" });
@@ -559,7 +668,14 @@ For each claim, distinguish verified source evidence from your interpretation. M
     );
   } catch (geminiError) {
     if (!process.env.OPENROUTER_API_KEY) throw geminiError;
-    return runOpenRouterResearch(params, researchPrompt, geminiError);
+    const fallbackResult = await runOpenRouterResearch(params, researchPrompt, geminiError);
+    const yt = await runYoutubeVideoSearch({
+      niche: params.niche,
+      format: params.format,
+      customTopic: params.customTopic,
+      apiKey: params.youtubeApiKey || "",
+    });
+    return { ...fallbackResult, youtubeTrends: yt.text, youtubeNotice: yt.notice };
   }
 
   const brief = (interaction.output_text || "").trim();
@@ -567,10 +683,18 @@ For each claim, distinguish verified source evidence from your interpretation. M
   if (!brief) {
     throw new Error("Live trend research returned no usable findings. No niche or content ideas were generated. Please retry research.");
   }
+  const yt = await runYoutubeVideoSearch({
+    niche: params.niche,
+    format: params.format,
+    customTopic: params.customTopic,
+    apiKey: params.youtubeApiKey || "",
+  });
   return {
     brief,
     news: extractNewsSection(brief),
     githubTrends: extractGithubSection(brief) || (await fetchGithubTrending()),
+    youtubeTrends: yt.text,
+    youtubeNotice: yt.notice,
     sources,
     checkedAt: new Date().toISOString(),
     provider: "gemini",
@@ -585,6 +709,7 @@ app.post("/api/research-trends", async (req, res) => {
       language = "Hinglish",
       customTopic = "",
       dayLabel = "Today",
+      youtubeApiKey = "",
     } = req.body ?? {};
 
     const result = await runTrendResearch({
@@ -593,6 +718,7 @@ app.post("/api/research-trends", async (req, res) => {
       language: String(language).slice(0, 30),
       customTopic: String(customTopic).slice(0, 220),
       dayLabel: String(dayLabel).slice(0, 60),
+      youtubeApiKey: String(youtubeApiKey).slice(0, 120),
     });
 
     res.json(result);
@@ -611,12 +737,14 @@ app.post("/api/discover-ideas", async (req, res) => {
       format = "Mixed social content",
       language = "Hinglish",
       customTopic = "",
+      youtubeApiKey = "",
     } = req.body ?? {};
 
     const cleanNiche = String(niche).slice(0, 80);
     const cleanFormat = String(format).slice(0, 50);
     const cleanLanguage = String(language).slice(0, 30);
     const cleanTopic = String(customTopic).slice(0, 180);
+    const cleanYoutubeKey = String(youtubeApiKey).slice(0, 120);
 
     // Mandatory gate: live Google Search research runs before any niche or idea generation.
     const research = await runTrendResearch({
@@ -625,6 +753,7 @@ app.post("/api/discover-ideas", async (req, res) => {
       language: cleanLanguage,
       customTopic: cleanTopic,
       dayLabel: "Niche and idea discovery",
+      youtubeApiKey: cleanYoutubeKey,
     });
 
     const languageRule =
@@ -711,6 +840,8 @@ Never make up engagement figures or call a concept viral without evidence.`,
         brief: research.brief,
         news: research.news,
         githubTrends: research.githubTrends,
+        youtubeTrends: research.youtubeTrends || "",
+        youtubeNotice: research.youtubeNotice,
         sources: research.sources,
         checkedAt: research.checkedAt,
       },
@@ -734,6 +865,7 @@ app.post("/api/generate-post", async (req, res) => {
       referenceImage = null,
       trendBrief = "",
       trendNews = "",
+      trendVideos = "",
       trendSources = [],
       trendCheckedAt = "",
     } = req.body ?? {};
@@ -765,6 +897,7 @@ app.post("/api/generate-post", async (req, res) => {
         : new Date().toISOString();
     let researchNotice: string | undefined;
     let activeTrendNews = typeof trendNews === "string" ? trendNews.trim().slice(0, 1800) : "";
+    let activeTrendVideos = typeof trendVideos === "string" ? trendVideos.trim().slice(0, 3000) : "";
 
     if (!activeTrendBrief) {
       const researched = await runTrendResearch({
@@ -776,6 +909,7 @@ app.post("/api/generate-post", async (req, res) => {
       });
       activeTrendBrief = researched.brief;
       activeTrendNews = researched.news;
+      activeTrendVideos = researched.youtubeTrends || "";
       activeSources = researched.sources;
       checkedAt = researched.checkedAt;
       researchNotice = researched.fallbackNotice;
@@ -804,6 +938,9 @@ ${cleanTopic ? `Specific Idea / Context: ${cleanTopic}` : "Pick a fresh, timely,
 
 TRENDING & VIRAL NEWS TO USE (verified live search findings):
 ${activeTrendNews || "See the live research report below for the trending news section."}
+
+TRENDING YOUTUBE VIDEOS & SHORTS (real recent videos with view counts):
+${activeTrendVideos || "No YouTube video data was provided."}
 
 LIVE TRENDING IDEAS & VIEW INSIGHTS TO APPLY:
 ${activeTrendBrief}

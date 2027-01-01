@@ -4,7 +4,7 @@
  */
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { CalendarDays, Bookmark, Instagram, SlidersHorizontal, Sparkles } from "lucide-react";
+import { CalendarDays, Bookmark, Instagram, KeyRound, SlidersHorizontal, Sparkles } from "lucide-react";
 import {
   CURATED_DAILY_STARTERS,
   getDefaultTodayPost,
@@ -24,11 +24,13 @@ import type {
 } from "./types";
 import { resizeDataUrlToPayload } from "./utils/imageUtils";
 import { consumeInstagramHash } from "./utils/instagram";
+import { readYoutubeApiKey } from "./utils/youtube";
 import { TodayStudio } from "./components/TodayStudio";
 import { PhotoEditor } from "./components/PhotoEditor";
 import { WeeklyPlanner } from "./components/WeeklyPlanner";
 import { SavedVault } from "./components/SavedVault";
 import { InstagramDesk } from "./components/InstagramDesk";
+import { ApiSettingsModal } from "./components/ApiSettingsModal";
 
 const STORAGE_CURRENT_KEY = "roshni_current_post_v1";
 const STORAGE_SAVED_KEY = "roshni_saved_posts_v1";
@@ -117,6 +119,8 @@ export default function App() {
     brief: string;
     news?: string;
     githubTrends?: string;
+    youtubeTrends?: string;
+    youtubeNotice?: string;
     sources: TrendSource[];
     checkedAt: string;
   } | null>(null);
@@ -124,7 +128,15 @@ export default function App() {
     niches: Array<{ name: string; audience: string; gap: string; competition: string; opportunity: string }>;
     ideas: Array<{ title: string; format: string; hook: string; visualConcept: string; captionAngle: string; audienceTrigger: string; researchConnection: string; evidenceLabel: string }>;
     originalityNote: string;
-    research: { brief: string; news?: string; githubTrends?: string; sources: TrendSource[]; checkedAt: string };
+    research: {
+      brief: string;
+      news?: string;
+      githubTrends?: string;
+      youtubeTrends?: string;
+      youtubeNotice?: string;
+      sources: TrendSource[];
+      checkedAt: string;
+    };
   } | null>(null);
   const [isDiscoveringIdeas, setIsDiscoveringIdeas] = useState(false);
   const [weekTrendNote, setWeekTrendNote] = useState<{
@@ -142,6 +154,7 @@ export default function App() {
   const [weekError, setWeekError] = useState<string | null>(null);
   const [weekNotice, setWeekNotice] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+  const [showApiSettings, setShowApiSettings] = useState(false);
 
   useEffect(() => {
     try {
@@ -244,6 +257,7 @@ export default function App() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           ...params,
+          youtubeApiKey: readYoutubeApiKey(),
           dayLabel: new Date().toLocaleDateString("en-IN", { weekday: "long", day: "numeric", month: "short" }),
         }),
       });
@@ -255,6 +269,8 @@ export default function App() {
         brief: data.brief,
         news: typeof data.news === "string" ? data.news : "",
         githubTrends: typeof data.githubTrends === "string" ? data.githubTrends : "",
+        youtubeTrends: typeof data.youtubeTrends === "string" ? data.youtubeTrends : "",
+        youtubeNotice: typeof data.youtubeNotice === "string" ? data.youtubeNotice : undefined,
         sources: Array.isArray(data.sources) ? data.sources : [],
         checkedAt: data.checkedAt || new Date().toISOString(),
       });
@@ -284,7 +300,7 @@ export default function App() {
       const response = await apiFetch("/api/discover-ideas", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(params),
+        body: JSON.stringify({ ...params, youtubeApiKey: readYoutubeApiKey() }),
       });
       const data = await response.json();
       if (!response.ok || data.error) {
@@ -297,6 +313,9 @@ export default function App() {
         brief: data.research.brief,
         news: typeof data.research.news === "string" ? data.research.news : "",
         githubTrends: typeof data.research.githubTrends === "string" ? data.research.githubTrends : "",
+        youtubeTrends: typeof data.research.youtubeTrends === "string" ? data.research.youtubeTrends : "",
+        youtubeNotice:
+          typeof data.research.youtubeNotice === "string" ? data.research.youtubeNotice : undefined,
         sources: Array.isArray(data.research.sources) ? data.research.sources : [],
         checkedAt: data.research.checkedAt || new Date().toISOString(),
       });
@@ -335,6 +354,7 @@ export default function App() {
           language: params.language,
           format: params.format,
           customTopic: params.customTopic,
+          youtubeApiKey: readYoutubeApiKey(),
           dayLabel,
         }),
       });
@@ -346,6 +366,9 @@ export default function App() {
         brief: trendData.brief,
         news: typeof trendData.news === "string" ? trendData.news : "",
         githubTrends: typeof trendData.githubTrends === "string" ? trendData.githubTrends : "",
+        youtubeTrends: typeof trendData.youtubeTrends === "string" ? trendData.youtubeTrends : "",
+        youtubeNotice:
+          typeof trendData.youtubeNotice === "string" ? trendData.youtubeNotice : undefined,
         sources: Array.isArray(trendData.sources) ? trendData.sources : [],
         checkedAt: trendData.checkedAt || new Date().toISOString(),
       });
@@ -363,6 +386,7 @@ export default function App() {
           dayLabel,
           trendBrief: trendData.brief,
           trendNews: trendData.news || "",
+          trendVideos: trendData.youtubeTrends || "",
           trendSources: trendData.sources,
           trendCheckedAt: trendData.checkedAt,
           referenceImage: referenceImage
@@ -615,7 +639,16 @@ export default function App() {
             })}
           </nav>
 
-          <div className="shrink-0">
+          <div className="shrink-0 flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setShowApiSettings(true)}
+              aria-label="API Settings"
+              title="API Settings"
+              className="studio-btn-ghost grid place-items-center w-10 h-10 rounded-full cursor-pointer"
+            >
+              <KeyRound className="w-4 h-4" />
+            </button>
             <button
               type="button"
               disabled={isGeneratingPost}
@@ -761,6 +794,12 @@ export default function App() {
           );
         })}
       </nav>
+
+      <ApiSettingsModal
+        open={showApiSettings}
+        onClose={() => setShowApiSettings(false)}
+        onShowToast={showToast}
+      />
 
       {/* Toast confirmation */}
       {toast && (

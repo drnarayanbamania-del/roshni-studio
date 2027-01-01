@@ -40,12 +40,28 @@ interface TodayStudioProps {
   isGenerating: boolean;
   generationStage: string | null;
   isCheckingTrends: boolean;
-  liveTrendPreview: { brief: string; news?: string; githubTrends?: string; sources: TrendSource[]; checkedAt: string } | null;
+  liveTrendPreview: {
+    brief: string;
+    news?: string;
+    githubTrends?: string;
+    youtubeTrends?: string;
+    youtubeNotice?: string;
+    sources: TrendSource[];
+    checkedAt: string;
+  } | null;
   discoveredIdeas: {
     niches: Array<{ name: string; audience: string; gap: string; competition: string; opportunity: string }>;
     ideas: Array<{ title: string; format: string; hook: string; visualConcept: string; captionAngle: string; audienceTrigger: string; researchConnection: string; evidenceLabel: string }>;
     originalityNote: string;
-    research: { brief: string; news?: string; githubTrends?: string; sources: TrendSource[]; checkedAt: string };
+    research: {
+      brief: string;
+      news?: string;
+      githubTrends?: string;
+      youtubeTrends?: string;
+      youtubeNotice?: string;
+      sources: TrendSource[];
+      checkedAt: string;
+    };
   } | null;
   isDiscoveringIdeas: boolean;
   onDiscoverIdeas: (params: { niche: string; language: LanguageOption; format: PostFormat; customTopic: string }) => void;
@@ -608,6 +624,16 @@ export function TodayStudio({
               <p className="text-sm text-[#3d4658] whitespace-pre-line leading-relaxed">{discoveredIdeas.research.githubTrends}</p>
             </div>
           )}
+          {(discoveredIdeas.research.youtubeTrends || discoveredIdeas.research.youtubeNotice) && (
+            <div className="rounded-2xl border border-[#f1c7cf] bg-[#fff3f5] p-5 space-y-2">
+              <h3 className="text-sm font-semibold text-[#8f1d3f]">Trending YouTube Videos &amp; Shorts (real views)</h3>
+              {discoveredIdeas.research.youtubeTrends ? (
+                <p className="text-sm text-[#45454d] whitespace-pre-line leading-relaxed break-words">{discoveredIdeas.research.youtubeTrends}</p>
+              ) : (
+                <p className="text-xs text-[#8f1d3f]">{discoveredIdeas.research.youtubeNotice}</p>
+              )}
+            </div>
+          )}
 
           <div className="studio-card p-5 space-y-2">
             <h3 className="text-sm font-semibold text-[#141416]">What the live research found</h3>
@@ -697,6 +723,16 @@ export function TodayStudio({
                   <div className="rounded-2xl border border-[#c9d6ee] bg-[#f2f6fd] p-4 space-y-1.5">
                     <h3 className="text-xs font-semibold text-[#1f3a6b]">Trending GitHub Repos &amp; Ideas</h3>
                     <p className="text-sm text-[#3d4658] whitespace-pre-line leading-relaxed">{liveTrendPreview.githubTrends}</p>
+                  </div>
+                )}
+                {(liveTrendPreview?.youtubeTrends || liveTrendPreview?.youtubeNotice) && (
+                  <div className="rounded-2xl border border-[#f1c7cf] bg-[#fff3f5] p-4 space-y-1.5">
+                    <h3 className="text-xs font-semibold text-[#8f1d3f]">Trending YouTube Videos &amp; Shorts (real views)</h3>
+                    {liveTrendPreview?.youtubeTrends ? (
+                      <p className="text-sm text-[#45454d] whitespace-pre-line leading-relaxed break-words">{liveTrendPreview.youtubeTrends}</p>
+                    ) : (
+                      <p className="text-xs text-[#8f1d3f]">{liveTrendPreview?.youtubeNotice}</p>
+                    )}
                   </div>
                 )}
                 <p className="text-[15px] text-[#28282e] leading-relaxed">
@@ -790,6 +826,16 @@ export function TodayStudio({
                 <div className="rounded-2xl border border-[#c9d6ee] bg-[#f2f6fd] p-5 space-y-1.5">
                   <h3 className="text-xs font-semibold text-[#1f3a6b]">Trending GitHub Repos &amp; Ideas</h3>
                   <p className="text-sm text-[#3d4658] whitespace-pre-line leading-relaxed">{liveTrendPreview.githubTrends}</p>
+                </div>
+              )}
+              {(liveTrendPreview.youtubeTrends || liveTrendPreview.youtubeNotice) && (
+                <div className="rounded-2xl border border-[#f1c7cf] bg-[#fff3f5] p-5 space-y-1.5">
+                  <h3 className="text-xs font-semibold text-[#8f1d3f]">Trending YouTube Videos &amp; Shorts (real views)</h3>
+                  {liveTrendPreview.youtubeTrends ? (
+                    <p className="text-sm text-[#45454d] whitespace-pre-line leading-relaxed break-words">{liveTrendPreview.youtubeTrends}</p>
+                  ) : (
+                    <p className="text-xs text-[#8f1d3f]">{liveTrendPreview.youtubeNotice}</p>
+                  )}
                 </div>
               )}
               <div className="studio-card p-5 text-sm text-[#323238] whitespace-pre-line leading-relaxed">

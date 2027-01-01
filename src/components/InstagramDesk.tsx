@@ -77,6 +77,18 @@ export function InstagramDesk({ defaultCaption, onShowToast }: InstagramDeskProp
     };
   }, []);
 
+  // Keep in sync when keys are saved from the header API Settings modal.
+  useEffect(() => {
+    const syncCreds = () => {
+      const creds = readInstagramAppCredentials();
+      setAppCreds(creds);
+      setSetupAppId(creds?.appId || "");
+      setSetupAppSecret(creds?.appSecret || "");
+    };
+    window.addEventListener("roshni-settings-updated", syncCreds);
+    return () => window.removeEventListener("roshni-settings-updated", syncCreds);
+  }, []);
+
   // API is ready if the server has env keys or the user saved their own App ID/Secret here.
   const configured = envConfigured === true || Boolean(appCreds);
 
