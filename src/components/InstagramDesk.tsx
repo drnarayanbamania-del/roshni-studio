@@ -1,20 +1,28 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
   Camera,
   CheckCircle2,
   ExternalLink,
   Film,
   Instagram,
+  KeyRound,
   Link2,
   LogOut,
   RefreshCw,
+  Save,
   Send,
+  Settings2,
+  Trash2,
 } from "lucide-react";
-import { apiFetch, apiUrl } from "../utils/api";
+import { apiFetch } from "../utils/api";
 import {
+  clearInstagramAppCredentials,
   clearInstagramConnection,
   prepareInstagramPhoto,
+  readInstagramAppCredentials,
   readInstagramConnection,
+  saveInstagramAppCredentials,
+  type InstagramAppCredentials,
   type InstagramConnection,
 } from "../utils/instagram";
 
@@ -29,7 +37,17 @@ export function InstagramDesk({ defaultCaption, onShowToast }: InstagramDeskProp
   const [connection, setConnection] = useState<InstagramConnection | null>(() =>
     readInstagramConnection(),
   );
-  const [configured, setConfigured] = useState<boolean | null>(null);
+  const [envConfigured, setEnvConfigured] = useState<boolean | null>(null);
+  const [appCreds, setAppCreds] = useState<InstagramAppCredentials | null>(() =>
+    readInstagramAppCredentials(),
+  );
+  const [showSetup, setShowSetup] = useState(false);
+  const [setupAppId, setSetupAppId] = useState(() => readInstagramAppCredentials()?.appId || "");
+  const [setupAppSecret, setSetupAppSecret] = useState(
+    () => readInstagramAppCredentials()?.appSecret || "",
+  );
+  const [setupError, setSetupError] = useState<string | null>(null);
+  const [connecting, setConnecting] = useState(false);
   const [mode, setMode] = useState<PublishMode>("photo");
   const [file, setFile] = useState<File | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
@@ -49,15 +67,18 @@ export function InstagramDesk({ defaultCaption, onShowToast }: InstagramDeskProp
     apiFetch("/api/instagram/status")
       .then((res) => res.json())
       .then((data) => {
-        if (!cancelled) setConfigured(Boolean(data?.configured));
+        if (!cancelled) setEnvConfigured(Boolean(data?.configured));
       })
       .catch(() => {
-        if (!cancelled) setConfigured(false);
+        if (!cancelled) setEnvConfigured(false);
       });
     return () => {
       cancelled = true;
     };
   }, []);
+
+  // API is ready if the server has env keys or the user saved their own App ID/Secret here.
+  const configured = envConfigured === true || Boolean(appCreds);
 
   useEffect(() => {
     if (!file) {
@@ -72,9 +93,62 @@ export function InstagramDesk({ defaultCaption, onShowToast }: InstagramDeskProp
   const expired =
     connection?.expiresAt ? connection.expiresAt > 0 && connection.expiresAt < Date.now() : false;
 
-  const handleConnect = () => {
-    // Full page navigation is required because Instagram shows its own login page.
-    window.location.href = apiUrl("/api/instagram/oauth/start");
+  const handleConnect = async () => {
+    setError(null);
+    if (!configured && !appCreds) {
+      setShowSetup(true);
+      setSetupError("Pehle App ID aur App Secret save karo, phir Connect dabao.");
+      return;
+    }
+    setConnecting(true);
+    try {
+      const res = await apiFetch("/api/instagram/oauth/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          appId: appCreds?.appId || "",
+          appSecret: appCreds?.appSecret || "",
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.url) {
+        throw new Error(data.error || "Could not start Instagram login.");
+      }
+      // Full page navigation is required because Instagram shows its own login page.
+      window.location.href = String(data.url);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not start Instagram login.");
+      setConnecting(false);
+    }
+  };
+
+  const handleSaveSetup = (event?: FormEvent) => {
+    event?.preventDefault();
+    const cleanId = setupAppId.trim();
+    const cleanSecret = setupAppSecret.trim();
+    if (!cleanId || !cleanSecret) {
+      setSetupError("App ID aur App Secret dono chahiye.");
+      return;
+    }
+    if (!/^[0-9]{10,20}$/.test(cleanId)) {
+      setSetupError("App ID sirf digits ka number hota hai (Meta app settings se copy karo).");
+      return;
+    }
+    const creds = { appId: cleanId, appSecret: cleanSecret };
+    saveInstagramAppCredentials(creds);
+    setAppCreds(creds);
+    setSetupError(null);
+    setShowSetup(false);
+    onShowToast("Instagram API settings saved on this device");
+  };
+
+  const handleClearSetup = () => {
+    clearInstagramAppCredentials();
+    setAppCreds(null);
+    setSetupAppId("");
+    setSetupAppSecret("");
+    setSetupError(null);
+    onShowToast("Instagram API settings removed");
   };
 
   const handleDisconnect = () => {
@@ -242,19 +316,117 @@ export function InstagramDesk({ defaultCaption, onShowToast }: InstagramDeskProp
                   Connect karte hi login page khulega. Login ke baad account yahi jud jaayega.
                 </p>
               </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowSetup((prev) => !prev)}
+                  className="studio-btn-ghost inline-flex items-center gap-1.5 rounded-full px-4 py-2.5 text-xs font-semibold cursor-pointer"
+                >
+                  <Settings2 className="w-3.5 h-3.5" />
+                  API Settings
+                </button>
+                <button
+                  type="button"
+                  onClick={handleConnect}
+                  disabled={connecting}
+                  className="studio-btn-primary inline-flex items-center gap-2 rounded-full px-5 py-2.5 text-sm font-semibold text-white disabled:opacity-50 cursor-pointer"
+                >
+                  <Link2 className="w-4 h-4" />
+                  {connecting ? "Opening login..." : "Connect Instagram"}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {connection && (
+            <div className="mt-3 flex justify-end">
               <button
                 type="button"
-                onClick={handleConnect}
-                disabled={configured === false}
-                className="studio-btn-primary inline-flex items-center gap-2 rounded-full px-5 py-2.5 text-sm font-semibold text-white disabled:opacity-50 cursor-pointer"
+                onClick={() => setShowSetup((prev) => !prev)}
+                className="studio-btn-ghost inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-xs font-semibold cursor-pointer"
               >
-                <Link2 className="w-4 h-4" />
-                Connect Instagram
+                <Settings2 className="w-3.5 h-3.5" />
+                API Settings
               </button>
             </div>
           )}
 
-          {configured === false && (
+          {showSetup && (
+            <form
+              onSubmit={handleSaveSetup}
+              className="mt-4 rounded-2xl border border-[#16131a]/10 bg-white/85 p-4 md:p-5 space-y-3"
+            >
+              <div className="flex items-center gap-2">
+                <KeyRound className="w-4 h-4 text-[#c83254]" />
+                <p className="text-sm font-semibold text-[#16131a]">Instagram API Settings</p>
+              </div>
+              <p className="text-xs text-[#615c69] leading-relaxed">
+                Meta app ki App ID aur App Secret yahan save karo. Ye sirf is device me rehti
+                hai aur login ke waqt server ko bheji jaati hai. Server env keys ho to ye
+                optional hai.
+              </p>
+              <div className="grid gap-3 md:grid-cols-2">
+                <div>
+                  <label className="block text-xs font-semibold uppercase tracking-[0.12em] text-[#8b8592] mb-1.5">
+                    App ID
+                  </label>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    value={setupAppId}
+                    onChange={(e) => setSetupAppId(e.target.value)}
+                    placeholder="123456789012345"
+                    className="studio-field w-full rounded-xl px-4 py-3 text-sm text-[#16131a]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold uppercase tracking-[0.12em] text-[#8b8592] mb-1.5">
+                    App Secret
+                  </label>
+                  <input
+                    type="password"
+                    value={setupAppSecret}
+                    onChange={(e) => setSetupAppSecret(e.target.value)}
+                    placeholder="Meta app secret"
+                    autoComplete="off"
+                    className="studio-field w-full rounded-xl px-4 py-3 text-sm text-[#16131a]"
+                  />
+                </div>
+              </div>
+              {setupError && <p className="text-xs font-medium text-red-700">{setupError}</p>}
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="submit"
+                  className="studio-btn-primary inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-xs font-semibold text-white cursor-pointer"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  Save API Settings
+                </button>
+                {appCreds && (
+                  <button
+                    type="button"
+                    onClick={handleClearSetup}
+                    className="studio-btn-ghost inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-xs font-semibold cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    Remove
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowSetup(false);
+                    setSetupError(null);
+                  }}
+                  className="studio-btn-ghost inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-xs font-semibold cursor-pointer"
+                >
+                  Close
+                </button>
+              </div>
+            </form>
+          )}
+
+          {configured === false && !showSetup && (
             <div className="mt-4 rounded-xl border border-amber-300/60 bg-amber-50/80 p-4 text-xs text-amber-900 leading-relaxed">
               <p className="font-semibold mb-1">Server par Instagram app setup baaki hai.</p>
               <ol className="list-decimal pl-4 space-y-1">

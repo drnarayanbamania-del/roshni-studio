@@ -45,6 +45,48 @@ export function clearInstagramConnection(): void {
   }
 }
 
+export interface InstagramAppCredentials {
+  appId: string;
+  appSecret: string;
+}
+
+export const IG_APP_STORAGE_KEY = "roshni_ig_app_v1";
+
+export function readInstagramAppCredentials(): InstagramAppCredentials | null {
+  try {
+    const raw = localStorage.getItem(IG_APP_STORAGE_KEY);
+    if (!raw) return null;
+    const data = JSON.parse(raw) as Partial<InstagramAppCredentials>;
+    if (!data || typeof data.appId !== "string" || typeof data.appSecret !== "string") return null;
+    if (!data.appId.trim() || !data.appSecret.trim()) return null;
+    return { appId: data.appId.trim(), appSecret: data.appSecret.trim() };
+  } catch {
+    return null;
+  }
+}
+
+export function saveInstagramAppCredentials(credentials: InstagramAppCredentials): void {
+  try {
+    localStorage.setItem(
+      IG_APP_STORAGE_KEY,
+      JSON.stringify({
+        appId: credentials.appId.trim(),
+        appSecret: credentials.appSecret.trim(),
+      }),
+    );
+  } catch {
+    // Ignore storage errors.
+  }
+}
+
+export function clearInstagramAppCredentials(): void {
+  try {
+    localStorage.removeItem(IG_APP_STORAGE_KEY);
+  } catch {
+    // Ignore storage errors.
+  }
+}
+
 export type InstagramHashResult =
   | { status: "connected"; connection: InstagramConnection }
   | { status: "error"; message: string }

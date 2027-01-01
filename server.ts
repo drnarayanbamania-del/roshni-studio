@@ -1186,7 +1186,7 @@ For each day, choose photoKey from: "cafe", "street", "ethnic", "morning", "suns
 const IG_GRAPH_VERSION = (process.env.INSTAGRAM_API_VERSION || "v27.0").trim();
 const IG_GRAPH_BASE = `https://graph.instagram.com/${IG_GRAPH_VERSION}`;
 const IG_SCOPES = "instagram_business_basic,instagram_business_content_publish";
-const igOauthStates = new Map<string, number>();
+const igOauthStates = new Map<string, { expiresAt: number; appId: string; appSecret: string }>();
 const IG_TEMP_DIR = path.join(os.tmpdir(), "roshni-ig-media");
 const IG_EXT_BY_MIME: Record<string, string> = {
   "image/jpeg": "jpg",
@@ -1228,27 +1228,34 @@ app.get("/api/instagram/status", (_req, res) => {
   res.json({ configured: isInstagramConfigured() });
 });
 
-app.get("/api/instagram/oauth/start", (req, res) => {
-  if (!isInstagramConfigured()) {
-    res
-      .status(400)
-      .json({ error: "Instagram connect is not configured yet. Add INSTAGRAM_APP_ID and INSTAGRAM_APP_SECRET on the server." });
+app.post("/api/instagram/oauth/start", (req, res) => {
+  const envAppId = String(process.env.INSTAGRAM_APP_ID || "").trim();
+  const envAppSecret = String(process.env.INSTAGRAM_APP_SECRET || "").trim();
+  const bodyAppId = String(req.body?.appId || "").trim();
+  const bodyAppSecret = String(req.body?.appSecret || "").trim();
+  const appId = bodyAppId || envAppId;
+  const appSecret = bodyAppSecret || envAppSecret;
+  if (!appId || !appSecret) {
+    res.status(400).json({
+      error:
+        "Add your Instagram App ID and App Secret in Instagram Desk > API Settings, or set INSTAGRAM_APP_ID and INSTAGRAM_APP_SECRET on the server.",
+    });
     return;
   }
   const now = Date.now();
-  for (const [key, exp] of igOauthStates) {
-    if (exp < now) igOauthStates.delete(key);
+  for (const [key, entry] of igOauthStates) {
+    if (entry.expiresAt < now) igOauthStates.delete(key);
   }
   const state = crypto.randomBytes(16).toString("hex");
-  igOauthStates.set(state, now + 10 * 60 * 1000);
+  igOauthStates.set(state, { expiresAt: now + 10 * 60 * 1000, appId, appSecret });
   const params = new URLSearchParams({
-    client_id: String(process.env.INSTAGRAM_APP_ID),
+    client_id: appId,
     redirect_uri: instagramRedirectUri(req),
     response_type: "code",
     scope: IG_SCOPES,
     state,
   });
-  res.redirect(`https://www.instagram.com/oauth/authorize?${params.toString()}`);
+  res.json({ url: `https://www.instagram.com/oauth/authorize?${params.toString()}` });
 });
 
 app.get("/api/instagram/oauth/callback", async (req, res) => {
@@ -1263,24 +1270,25 @@ app.get("/api/instagram/oauth/callback", async (req, res) => {
       fail(String(errorDescription || error));
       return;
     }
-    if (!isInstagramConfigured()) {
-      fail("Instagram connect is not configured on the server.");
-      return;
-    }
     if (typeof code !== "string" || !code) {
       fail("Instagram did not return an authorization code.");
       return;
     }
-    if (typeof state !== "string" || !igOauthStates.has(state)) {
+    const stateEntry = typeof state === "string" ? igOauthStates.get(state) : undefined;
+    if (!stateEntry || stateEntry.expiresAt < Date.now()) {
       fail("Instagram login link expired. Please try connecting again.");
       return;
     }
-    igOauthStates.delete(state);
+    igOauthStates.delete(String(state));
 
     const cleanCode = code.replace(/#_$/, "");
     const redirectUri = instagramRedirectUri(req);
-    const clientId = String(process.env.INSTAGRAM_APP_ID);
-    const clientSecret = String(process.env.INSTAGRAM_APP_SECRET);
+    const clientId = stateEntry.appId || String(process.env.INSTAGRAM_APP_ID || "");
+    const clientSecret = stateEntry.appSecret || String(process.env.INSTAGRAM_APP_SECRET || "");
+    if (!clientId || !clientSecret) {
+      fail("Instagram App ID or App Secret is missing. Add them again in Instagram Desk > API Settings.");
+      return;
+    }
 
     // 1. Exchange code for a short-lived token (valid 1 hour).
     const shortRes = await fetch("https://api.instagram.com/oauth/access_token", {
