@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Roshni Studio</string>
+    <string name="title_activity_main">Roshni Studio</string>
+    <string name="package_name">com.narayan.roshnistudio</string>
+    <string name="custom_url_scheme">com.narayan.roshnistudio</string>
+</resources>

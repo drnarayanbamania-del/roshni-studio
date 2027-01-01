@@ -1,0 +1,873 @@
+import dotenv from "dotenv";
+import express from "express";
+import cors from "cors";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { GoogleGenAI } from "@google/genai";
+
+dotenv.config();
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number(process.env.PORT || 3000);
+const MODEL_TEXT = "gemini-helium";
+
+const ai = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY,
+  httpOptions: { headers: { "User-Agent": "aistudio-build" } },
+});
+
+const app = express();
+const allowedOrigins = (process.env.CORS_ORIGINS || "")
+  .split(",")
+  .map((origin) => origin.trim())
+  .filter(Boolean);
+app.use(cors({
+  origin(origin, callback) {
+    // Native Capacitor requests may omit Origin on some Android versions.
+    if (!origin || origin === "capacitor://localhost" || origin === "https://localhost" || allowedOrigins.includes(origin)) {
+      callback(null, true);
+      return;
+    }
+    callback(new Error("Origin is not allowed by CORS configuration."));
+  },
+  methods: ["GET", "POST", "OPTIONS"],
+  allowedHeaders: ["Content-Type", "Authorization"],
+}));
+app.use(express.json({ limit: "6mb" }));
+
+function parseGeminiError(error: unknown): { status: number; message: string } {
+  const err = error as { status?: number; message?: string; code?: number };
+  const rawMessage = err?.message || "Something went wrong while generating your content.";
+  const status = Number(err?.status || err?.code || 500);
+
+  if (
+    rawMessage.includes("API_KEY_INVALID") ||
+    rawMessage.includes("PERMISSION_DENIED") ||
+    status === 403
+  ) {
+    return {
+      status: 403,
+      message: "Please set a valid GEMINI_API_KEY in the server environment (Render > Environment) and try again.",
+    };
+  }
+  if (rawMessage.includes("RESOURCE_EXHAUSTED") || status === 429) {
+    return {
+      status: 429,
+      message: "Rate limit reached right now. Please wait a few seconds and try again.",
+    };
+  }
+  if (status === 400 && rawMessage.toLowerCase().includes("api key")) {
+    return {
+      status: 400,
+      message: "GEMINI_API_KEY is missing or invalid. Set it in the server environment (Render > Environment).",
+    };
+  }
+  return {
+    status: status >= 400 && status < 600 ? status : 500,
+    message: rawMessage,
+  };
+}
+
+function logServerError(label: string, error: unknown): void {
+  const err = error as { status?: number; code?: number; message?: string };
+  const status = Number(err?.status || err?.code || 500);
+  const message = String(err?.message || "Unknown error").split("\n")[0].slice(0, 300);
+  console.error(`${label}: status=${status} message=${message}`);
+}
+
+function safeJsonParse<T>(text: string | undefined, fallbackError: string): T {
+  const trimmed = (text || "").trim();
+  if (!trimmed) {
+    throw new Error(fallbackError);
+  }
+  try {
+    return JSON.parse(trimmed) as T;
+  } catch {
+    const fenced = trimmed.match(/```json\s*([\s\S]*?)\s*```/i);
+    if (fenced && fenced[1]) {
+      return JSON.parse(fenced[1]) as T;
+    }
+    const braced = trimmed.match(/(\{[\s\S]*\}|\[[\s\S]*\])/);
+    if (braced && braced[1]) {
+      return JSON.parse(braced[1]) as T;
+    }
+    throw new Error(fallbackError);
+  }
+}
+
+async function createWithRetry<T>(fn: () => Promise<T>, maxRetries = 2): Promise<T> {
+  let lastError: unknown;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      return await fn();
+    } catch (error) {
+      lastError = error;
+      const err = error as { status?: number; message?: string };
+      const isTransient =
+        err?.status === 503 ||
+        err?.status === 500 ||
+        (err?.message || "").toLowerCase().includes("timeout");
+      if (!isTransient || attempt === maxRetries) {
+        throw error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 600 * (attempt + 1)));
+    }
+  }
+  throw lastError;
+}
+
+/**
+ * Gemini remains the primary model. OpenRouter's free-only router is used as
+ * a text-generation fallback when Gemini generation is unavailable. Live trend
+ * research is intentionally excluded: it requires Gemini's Google Search tool,
+ * and we must never replace failed live research with invented trends.
+ */
+async function createWithProviderFallback(params: any): Promise<{ output_text: string; provider: "gemini" | "openrouter" }> {
+  try {
+    const result = await createWithRetry(() => ai.interactions.create(params));
+    const output = String(result?.output_text || "").trim();
+    if (!output) throw new Error("Gemini returned an empty response.");
+    return { output_text: output, provider: "gemini" };
+  } catch (geminiError) {
+    const openRouterKey = process.env.OPENROUTER_API_KEY;
+    if (!openRouterKey) throw geminiError;
+
+    const inputParts: Array<{ type?: string; text?: string; mime_type?: string; data?: string }> =
+      Array.isArray(params.input) ? params.input : [{ type: "text", text: String(params.input ?? "") }];
+    const userContent: any[] = [];
+    for (const part of inputParts) {
+      if (part.type === "image" && part.data && part.mime_type) {
+        userContent.push({
+          type: "image_url",
+          image_url: { url: `data:${part.mime_type};base64,${part.data}` },
+        });
+      } else if (part.text) {
+        userContent.push({ type: "text", text: part.text });
+      }
+    }
+
+    const schema = params.response_format?.schema;
+    const schemaInstruction = schema
+      ? `\n\nReturn ONLY valid JSON matching this JSON Schema. Do not include markdown fences:\n${JSON.stringify(schema)}`
+      : "";
+    const systemText = String(params.system_instruction || "You are a helpful assistant.");
+    const messages: any[] = [
+      { role: "system", content: systemText + schemaInstruction },
+      { role: "user", content: userContent.length === 1 && userContent[0].type === "text" ? userContent[0].text : userContent },
+    ];
+
+    const model = process.env.OPENROUTER_FREE_MODEL || "openrouter/free";
+    const response = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${openRouterKey}`,
+        "Content-Type": "application/json",
+        "X-Title": "Roshni Studio",
+      },
+      body: JSON.stringify({
+        model,
+        messages,
+        temperature: 0.7,
+        max_tokens: 8192,
+        ...(schema ? { response_format: { type: "json_object" } } : {}),
+      }),
+      signal: AbortSignal.timeout(90_000),
+    });
+
+    const payload = await response.json().catch(() => ({} as any));
+    if (!response.ok) {
+      const detail = payload?.error?.message || `OpenRouter returned HTTP ${response.status}`;
+      const error = new Error(`Gemini failed and free-model fallback also failed: ${detail}`) as Error & { status?: number };
+      error.status = response.status;
+      throw error;
+    }
+
+    const content = payload?.choices?.[0]?.message?.content;
+    const output = typeof content === "string"
+      ? content.trim()
+      : Array.isArray(content)
+        ? content.map((item: any) => item?.text || "").join("\n").trim()
+        : "";
+    if (!output) throw new Error("Gemini failed and OpenRouter returned an empty response.");
+    console.warn(`[AI fallback] Gemini unavailable; generated with ${payload?.model || model}.`);
+    return { output_text: output, provider: "openrouter" };
+  }
+}
+
+const VALID_PHOTO_KEYS = ["cafe", "street", "ethnic", "morning", "sunset", "travel"] as const;
+
+type TrendSource = { title: string; url: string };
+
+function isSafeHttpUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === "https:" || parsed.protocol === "http:";
+  } catch {
+    return false;
+  }
+}
+
+function extractUrlSources(interaction: {
+  steps?: Array<{
+    type?: string;
+    content?: Array<{
+      type?: string;
+      annotations?: Array<{ type?: string; url?: string; title?: string }>;
+    }>;
+  }>;
+}): TrendSource[] {
+  const byUrl = new Map<string, TrendSource>();
+  for (const step of interaction.steps ?? []) {
+    if (step.type === "model_output") {
+      for (const block of step.content ?? []) {
+        if (block.type === "text") {
+          for (const ann of block.annotations ?? []) {
+            if (ann.type === "url_citation" && ann.url && isSafeHttpUrl(ann.url)) {
+              if (!byUrl.has(ann.url)) {
+                byUrl.set(ann.url, {
+                  url: ann.url,
+                  title: ann.title || new URL(ann.url).hostname.replace(/^www\./, ""),
+                });
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  return Array.from(byUrl.values()).slice(0, 6);
+}
+
+function sanitizeReferenceImage(
+  raw: unknown,
+): { base64: string; mimeType: string } | null {
+  if (!raw || typeof raw !== "object") return null;
+  const candidate = raw as { base64?: unknown; mimeType?: unknown };
+  if (typeof candidate.base64 !== "string" || typeof candidate.mimeType !== "string") {
+    return null;
+  }
+  const cleanMime = candidate.mimeType.trim().toLowerCase();
+  if (!["image/jpeg", "image/jpg", "image/png", "image/webp"].includes(cleanMime)) {
+    return null;
+  }
+  const cleanBase64 = candidate.base64.replace(/\s+/g, "");
+  if (cleanBase64.length < 32 || cleanBase64.length > 4_800_000) {
+    return null;
+  }
+  return {
+    base64: cleanBase64,
+    mimeType: cleanMime === "image/jpg" ? "image/jpeg" : cleanMime,
+  };
+}
+
+async function runTrendResearch(params: {
+  niche: string;
+  format: string;
+  language: string;
+  customTopic: string;
+  dayLabel: string;
+}): Promise<{ brief: string; sources: TrendSource[]; checkedAt: string }> {
+  const year = new Date().getFullYear();
+  const monthYear = new Date().toLocaleDateString("en-IN", { month: "long", year: "numeric" });
+  const topicFragment = params.customTopic ? ` related to "${params.customTopic}"` : "";
+
+  const interaction = await createWithRetry(() =>
+    ai.interactions.create({
+      model: MODEL_TEXT,
+      system_instruction:
+        "You are a live social-media trend intelligence researcher. You MUST use Google Search, prioritize recent dated sources and publicly accessible examples, and clearly separate observed evidence from your own analysis. Never invent view counts, engagement metrics, viral status, audio names, or source URLs. Research both post/reel concepts AND image/visual ideas. Focus on India unless the user specifies otherwise.",
+      input: `Search the live web for current Instagram/social content trends in ${monthYear} (${year}) for the "${params.niche}" niche and "${params.format}" format${topicFragment}.
+Research before recommending anything. Return a compact evidence-led report with:
+1. Current viral/high-performing post and Reel patterns, with examples where publicly discoverable.
+2. Current image/photo/carousel visual trends: composition, colors, lighting, styling, text overlays and design direction.
+3. Hooks, storytelling structures and comment/save/share triggers being used.
+4. Emerging sub-niches and underserved audience questions/content gaps.
+5. Relevant hashtags or audio moods only when verified by current sources; do not invent exact trending audio.
+6. For each claim, distinguish verified source evidence from your interpretation. Mention dates/time window when available.
+Do not claim a post is viral or provide metrics unless the source supports it. If evidence is limited, say so explicitly. Keep the report practical and include clickable source citations via Google Search.`,
+      tools: [{ type: "google_search" }],
+      generation_config: { thinking_level: "low" },
+      store: false,
+    }),
+  );
+
+  const brief = (interaction.output_text || "").trim();
+  const sources = extractUrlSources(interaction as Parameters<typeof extractUrlSources>[0]);
+  if (!brief) {
+    throw new Error("Live trend research returned no usable findings. No niche or content ideas were generated. Please retry research.");
+  }
+  return {
+    brief,
+    sources,
+    checkedAt: new Date().toISOString(),
+  };
+}
+
+app.post("/api/research-trends", async (req, res) => {
+  try {
+    const {
+      niche = "Cafe & Lifestyle",
+      format = "Photo Post",
+      language = "Hinglish",
+      customTopic = "",
+      dayLabel = "Today",
+    } = req.body ?? {};
+
+    const result = await runTrendResearch({
+      niche: String(niche).slice(0, 80),
+      format: String(format).slice(0, 40),
+      language: String(language).slice(0, 30),
+      customTopic: String(customTopic).slice(0, 220),
+      dayLabel: String(dayLabel).slice(0, 60),
+    });
+
+    res.json(result);
+  } catch (error) {
+    logServerError("research-trends error", error);
+    const { status, message } = parseGeminiError(error);
+    res.status(status).json({ error: message });
+  }
+});
+
+
+app.post("/api/discover-ideas", async (req, res) => {
+  try {
+    const {
+      niche = "Lifestyle & Fashion",
+      format = "Mixed social content",
+      language = "Hinglish",
+      customTopic = "",
+    } = req.body ?? {};
+
+    const cleanNiche = String(niche).slice(0, 80);
+    const cleanFormat = String(format).slice(0, 50);
+    const cleanLanguage = String(language).slice(0, 30);
+    const cleanTopic = String(customTopic).slice(0, 180);
+
+    // Mandatory gate: live Google Search research runs before any niche or idea generation.
+    const research = await runTrendResearch({
+      niche: cleanNiche,
+      format: cleanFormat,
+      language: cleanLanguage,
+      customTopic: cleanTopic,
+      dayLabel: "Niche and idea discovery",
+    });
+
+    const languageRule =
+      cleanLanguage === "Hindi"
+        ? "Write niche names and ideas in natural Hindi (Devanagari), with clear English visual-production notes."
+        : cleanLanguage === "English"
+          ? "Write in clear, concise English."
+          : "Write in natural Indian Hinglish (Roman script), with clear English visual-production notes.";
+
+    const interaction = await createWithProviderFallback({
+        model: MODEL_TEXT,
+        system_instruction: `You are a rigorous social content strategist. Generate new niche opportunities and original post/image ideas ONLY from the supplied live research. ${languageRule} Do not claim guaranteed virality. Do not invent metrics, examples, sources, or trending audio. Mark each idea as evidence-backed or an informed creative hypothesis. Avoid copying an existing creator's post.`,
+        input: `LIVE RESEARCH (must be the basis for every recommendation):
+${research.brief}
+
+Current niche: ${cleanNiche}
+Preferred format: ${cleanFormat}
+Optional topic/context: ${cleanTopic || "None"}
+
+Generate:
+- 3 niche/sub-niche opportunities, each with target audience, observed demand/content gap, competition note, and why it may be worth testing.
+- 6 original content ideas. Include a mix of post, Reel, carousel and image concepts.
+- For each idea include title, format, hook, visual/image concept, caption angle, audience trigger, research connection, and evidence label ("Source-backed pattern" or "Creative hypothesis").
+- Add a short originality note. Keep source-backed observations separate from creative extrapolations.
+Never make up engagement figures or call a concept viral without evidence.`,
+        generation_config: { thinking_level: "low" },
+        store: false,
+        response_format: {
+          type: "text",
+          mime_type: "application/json",
+          schema: {
+            type: "object",
+            properties: {
+              niches: {
+                type: "array",
+                items: {
+                  type: "object",
+                  properties: {
+                    name: { type: "string" },
+                    audience: { type: "string" },
+                    gap: { type: "string" },
+                    competition: { type: "string" },
+                    opportunity: { type: "string" },
+                  },
+                  required: ["name", "audience", "gap", "competition", "opportunity"],
+                },
+              },
+              ideas: {
+                type: "array",
+                items: {
+                  type: "object",
+                  properties: {
+                    title: { type: "string" },
+                    format: { type: "string" },
+                    hook: { type: "string" },
+                    visualConcept: { type: "string" },
+                    captionAngle: { type: "string" },
+                    audienceTrigger: { type: "string" },
+                    researchConnection: { type: "string" },
+                    evidenceLabel: { type: "string" },
+                  },
+                  required: ["title", "format", "hook", "visualConcept", "captionAngle", "audienceTrigger", "researchConnection", "evidenceLabel"],
+                },
+              },
+              originalityNote: { type: "string" },
+            },
+            required: ["niches", "ideas", "originalityNote"],
+          },
+        },
+      });
+
+    const result = safeJsonParse<{
+      niches: Array<Record<string, unknown>>;
+      ideas: Array<Record<string, unknown>>;
+      originalityNote: string;
+    }>(interaction.output_text, "Could not generate research-backed niche and idea suggestions.");
+
+    res.json({
+      ...result,
+      aiProvider: interaction.provider,
+      research: {
+        brief: research.brief,
+        sources: research.sources,
+        checkedAt: research.checkedAt,
+      },
+    });
+  } catch (error) {
+    logServerError("discover-ideas error", error);
+    const { status, message } = parseGeminiError(error);
+    res.status(status).json({ error: message });
+  }
+});
+
+app.post("/api/generate-post", async (req, res) => {
+  try {
+    const {
+      niche = "Lifestyle & Cafe",
+      language = "Hinglish",
+      mood = "Witty & Relatable",
+      format = "Photo Post",
+      customTopic = "",
+      dayLabel = "Today",
+      referenceImage = null,
+      trendBrief = "",
+      trendSources = [],
+      trendCheckedAt = "",
+    } = req.body ?? {};
+
+    const cleanNiche = String(niche).slice(0, 80);
+    const cleanLanguage = String(language).slice(0, 30);
+    const cleanMood = String(mood).slice(0, 60);
+    const cleanFormat = String(format).slice(0, 40);
+    const cleanTopic = String(customTopic).slice(0, 220);
+    const cleanDay = String(dayLabel).slice(0, 60);
+    const cleanRef = sanitizeReferenceImage(referenceImage);
+
+    // Always verify live trends first before creating any post or photo direction
+    let activeTrendBrief = typeof trendBrief === "string" ? trendBrief.trim().slice(0, 2400) : "";
+    let activeSources: TrendSource[] = Array.isArray(trendSources)
+      ? trendSources
+          .filter(
+            (s): s is TrendSource =>
+              Boolean(s) &&
+              typeof s.url === "string" &&
+              isSafeHttpUrl(s.url) &&
+              typeof s.title === "string",
+          )
+          .slice(0, 6)
+      : [];
+    let checkedAt =
+      typeof trendCheckedAt === "string" && trendCheckedAt.trim()
+        ? trendCheckedAt.trim()
+        : new Date().toISOString();
+
+    if (!activeTrendBrief) {
+      const researched = await runTrendResearch({
+        niche: cleanNiche,
+        format: cleanFormat,
+        language: cleanLanguage,
+        customTopic: cleanTopic,
+        dayLabel: cleanDay,
+      });
+      activeTrendBrief = researched.brief;
+      activeSources = researched.sources;
+      checkedAt = researched.checkedAt;
+    }
+
+    const languageRule =
+      cleanLanguage === "Hinglish"
+        ? "Write captions, hooks, overlayText, firstComment, trendingHooks, and storyIdeas in natural, breezy Gen-Z Indian Hinglish (Roman script, like how a stylish 23-year-old girl from Mumbai/Delhi/Jaipur talks — warm, sharp, never cringe or robotic). Keep photoGuide fields and trendInsights.summary/whyItWorks/referenceBreakdown in clear easy English."
+        : cleanLanguage === "Hindi"
+          ? "Write captions, hooks, overlayText, firstComment, trendingHooks, and storyIdeas in natural modern Hindi (Devanagari script, friendly and aesthetic, never overly formal). Keep photoGuide fields in clear English."
+          : "Write all content in crisp, effortless modern English with relatable 23-year-old creator energy.";
+
+    const systemInstruction = `You are a top Instagram creative director helping a stylish, relatable 23-year-old Indian woman build an organic, viral Instagram presence.
+You have already checked live trending ideas and high-view formats below — weave those trend insights naturally into the hook, format, caption pacing, photo direction, hashtags, and reel scenes.
+${cleanRef ? "The user also attached a REFERENCE IMAGE. Study its exact outfit aesthetic, color palette, lighting mood, camera framing, background vibe, and pose energy. Adapt the new post's photoGuide and photoGuide.imagePrompt to capture that same winning visual DNA while keeping it fresh, original, and aligned with the live trends." : ""}
+Avoid cheesy clichés, avoid excessive emojis (at most 1-2 tasteful emojis in the caption), and never use hashtags inside the caption body itself (put them in the hashtags array).
+Make the photoGuide ultra-practical for shooting on a smartphone, plus include one rich copy-paste AI image generation prompt in photoGuide.imagePrompt.
+${languageRule}`;
+
+    const textPrompt = `Create one complete daily viral Instagram post kit for ${cleanDay}.
+Niche: ${cleanNiche}
+Mood / Tone: ${cleanMood}
+Post Format: ${cleanFormat}
+${cleanTopic ? `Specific Idea / Context: ${cleanTopic}` : "Pick a fresh, timely, high-save angle that resonates with women in their early 20s."}
+
+LIVE TRENDING IDEAS & VIEW INSIGHTS TO APPLY:
+${activeTrendBrief}
+
+${cleanRef ? "A reference image is attached above/alongside. Analyze its outfit, colors, pose, lighting, and mood carefully, fill trendInsights.referenceBreakdown clearly, and mirror its aesthetic in photoGuide and photoGuide.imagePrompt." : "No reference image was attached; set trendInsights.referenceBreakdown to an empty string."}
+
+Choose photoKey as the single best match from: "cafe", "street", "ethnic", "morning", "sunset", "travel".`;
+
+    const inputPayload = cleanRef
+      ? [
+          {
+            type: "image" as const,
+            mime_type: cleanRef.mimeType,
+            data: cleanRef.base64,
+          },
+          {
+            type: "text" as const,
+            text: textPrompt,
+          },
+        ]
+      : textPrompt;
+
+    const interaction = await createWithProviderFallback({
+        model: MODEL_TEXT,
+        system_instruction: systemInstruction,
+        input: inputPayload,
+        generation_config: { thinking_level: "low" },
+        store: false,
+        response_format: {
+          type: "text",
+          mime_type: "application/json",
+          schema: {
+            type: "object",
+            properties: {
+              title: { type: "string", description: "Short editorial title (3-6 words)." },
+              hookLine: { type: "string", description: "Scroll-stopping opening hook (6-12 words)." },
+              overlayText: { type: "string", description: "Aesthetic text to stamp on the photo (3-7 words)." },
+              caption: { type: "string", description: "Full ready-to-post Instagram caption with clean line breaks, no hashtags." },
+              altCaption: { type: "string", description: "Short cool-girl 1-line alternative caption." },
+              hashtags: {
+                type: "array",
+                items: { type: "string" },
+                description: "12 curated Instagram hashtags without spaces, each starting with #.",
+              },
+              firstComment: { type: "string", description: "Engaging question to pin as the first comment." },
+              bestTime: { type: "string", description: "Best IST posting window, e.g. 6:30 PM - 8:00 PM IST." },
+              photoKey: {
+                type: "string",
+                enum: [...VALID_PHOTO_KEYS],
+                description: "Closest matching starter aesthetic photo.",
+              },
+              photoGuide: {
+                type: "object",
+                properties: {
+                  outfit: { type: "string" },
+                  pose: { type: "string" },
+                  lighting: { type: "string" },
+                  location: { type: "string" },
+                  editingTip: { type: "string" },
+                  imagePrompt: { type: "string", description: "Detailed photorealistic prompt usable in any AI image generator." },
+                },
+                required: ["outfit", "pose", "lighting", "location", "editingTip", "imagePrompt"],
+              },
+              reelIdea: {
+                type: "object",
+                properties: {
+                  audioVibe: { type: "string" },
+                  duration: { type: "string" },
+                  scenes: {
+                    type: "array",
+                    items: { type: "string" },
+                    description: "3-4 quick shot-by-shot clips for a 10-15s Reel.",
+                  },
+                },
+                required: ["audioVibe", "duration", "scenes"],
+              },
+              storyIdeas: {
+                type: "array",
+                items: { type: "string" },
+                description: "2 interactive Story sticker ideas (poll, slider, or question box).",
+              },
+              carouselSlides: {
+                type: "array",
+                items: { type: "string" },
+                description: "4 concise punchy texts for carousel quote cards.",
+              },
+              trendSummary: {
+                type: "string",
+                description: "1-2 sentences explaining the exact current trend angle used in this post.",
+              },
+              trendingHooks: {
+                type: "array",
+                items: { type: "string" },
+                description: "3 alternate high-view hook lines inspired by the live trend research.",
+              },
+              whyItWorks: {
+                type: "string",
+                description: "Short practical explanation of why this trend gets views and saves.",
+              },
+              referenceBreakdown: {
+                type: "string",
+                description: "Short breakdown of the uploaded reference image aesthetic applied to this post, or empty string if none.",
+              },
+            },
+            required: [
+              "title",
+              "hookLine",
+              "overlayText",
+              "caption",
+              "altCaption",
+              "hashtags",
+              "firstComment",
+              "bestTime",
+              "photoKey",
+              "photoGuide",
+              "reelIdea",
+              "storyIdeas",
+              "carouselSlides",
+              "trendSummary",
+              "trendingHooks",
+              "whyItWorks",
+              "referenceBreakdown",
+            ],
+          },
+        },
+      });
+
+    const parsed = safeJsonParse<Record<string, unknown>>(
+      interaction.output_text,
+      "Unable to parse the generated post. Please try again.",
+    );
+
+    const { trendSummary, trendingHooks, whyItWorks, referenceBreakdown, ...postFields } = parsed;
+
+    res.json({
+      aiProvider: interaction.provider,
+      post: {
+        ...postFields,
+        niche: cleanNiche,
+        language: cleanLanguage,
+        mood: cleanMood,
+        format: cleanFormat,
+        photoKey: VALID_PHOTO_KEYS.includes(postFields.photoKey as (typeof VALID_PHOTO_KEYS)[number])
+          ? postFields.photoKey
+          : "cafe",
+        trendInsights: {
+          summary: String(trendSummary || ""),
+          trendingHooks: Array.isArray(trendingHooks)
+            ? trendingHooks.map((h) => String(h)).slice(0, 3)
+            : [],
+          whyItWorks: String(whyItWorks || ""),
+          referenceBreakdown: cleanRef ? String(referenceBreakdown || "").trim() : undefined,
+          checkedAt,
+          sources: activeSources,
+        },
+      },
+    });
+  } catch (error) {
+    logServerError("generate-post error", error);
+    const { status, message } = parseGeminiError(error);
+    res.status(status).json({ error: message });
+  }
+});
+
+app.post("/api/remix-caption", async (req, res) => {
+  try {
+    const {
+      caption = "",
+      style = "Witty & Relatable",
+      language = "Hinglish",
+      niche = "Lifestyle & Cafe",
+    } = req.body ?? {};
+
+    const cleanCaption = String(caption).trim().slice(0, 1200);
+    if (!cleanCaption) {
+      res.status(400).json({ error: "Please provide a caption to remix." });
+      return;
+    }
+
+    const languageRule =
+      language === "Hinglish"
+        ? "Write in natural breezy Gen-Z Indian Hinglish (Roman script)."
+        : language === "Hindi"
+          ? "Write in modern, aesthetic Hindi (Devanagari script)."
+          : "Write in crisp, effortless modern English.";
+
+    const interaction = await createWithProviderFallback({
+        model: MODEL_TEXT,
+        system_instruction: `You rewrite Instagram captions for a 23-year-old Indian woman creator. ${languageRule} Keep hashtags out of the caption body. Max 1-2 subtle emojis.`,
+        input: `Remix this Instagram caption into a "${String(style).slice(0, 60)}" vibe for the "${String(niche).slice(0, 60)}" niche:\n\n${cleanCaption}`,
+        generation_config: { thinking_level: "low" },
+        store: false,
+        response_format: {
+          type: "text",
+          mime_type: "application/json",
+          schema: {
+            type: "object",
+            properties: {
+              hookLine: { type: "string" },
+              caption: { type: "string" },
+              firstComment: { type: "string" },
+            },
+            required: ["hookLine", "caption", "firstComment"],
+          },
+        },
+      });
+
+    const parsed = safeJsonParse<{ hookLine: string; caption: string; firstComment: string }>(
+      interaction.output_text,
+      "Could not remix caption right now.",
+    );
+    res.json({ ...parsed, aiProvider: interaction.provider });
+  } catch (error) {
+    logServerError("remix-caption error", error);
+    const { status, message } = parseGeminiError(error);
+    res.status(status).json({ error: message });
+  }
+});
+
+app.post("/api/generate-week", async (req, res) => {
+  try {
+    const {
+      primaryNiche = "Mixed Lifestyle & Fashion",
+      language = "Hinglish",
+      goal = "Grow followers & saves",
+      dayDates = [],
+    } = req.body ?? {};
+
+    const cleanDates = Array.isArray(dayDates)
+      ? dayDates.slice(0, 7).map((d) => ({
+          dayName: String(d?.dayName || "").slice(0, 20),
+          dateLabel: String(d?.dateLabel || "").slice(0, 24),
+        }))
+      : [];
+
+    const languageRule =
+      language === "Hinglish"
+        ? "Use natural Hinglish (Roman script) for title, hookLine, and brief."
+        : language === "Hindi"
+          ? "Use natural modern Hindi (Devanagari script) for title, hookLine, and brief."
+          : "Use crisp modern English for title, hookLine, and brief.";
+
+    const scheduleHint =
+      cleanDates.length === 7
+        ? cleanDates.map((d, i) => `Day ${i + 1}: ${d.dayName} (${d.dateLabel})`).join(", ")
+        : "Monday through Sunday (7 days)";
+
+    // Check live Instagram trends first before planning the week
+    const trendData = await runTrendResearch({
+      niche: String(primaryNiche).slice(0, 80),
+      format: "Mixed Reels, Photo Posts, and Carousels",
+      language: String(language).slice(0, 30),
+      customTopic: String(goal).slice(0, 80),
+      dayLabel: "Next 7 Days",
+    });
+
+    const interaction = await createWithProviderFallback({
+        model: MODEL_TEXT,
+        system_instruction: `You are an Instagram content strategist building a balanced, high-engagement 7-day plan for a 23-year-old Indian woman creator. Base the week's ideas on the live trending insights provided below. Mix Reels, Photo Posts, and Carousels so her feed feels cohesive and realistic to shoot in one week. ${languageRule}`,
+        input: `Create a 7-day Instagram plan.
+Schedule: ${scheduleHint}
+Primary Vibe: ${String(primaryNiche).slice(0, 80)}
+Goal: ${String(goal).slice(0, 80)}
+
+LIVE TRENDING IDEAS & VIEW INSIGHTS TO APPLY:
+${trendData.brief}
+
+For each day, choose photoKey from: "cafe", "street", "ethnic", "morning", "sunset", "travel".`,
+        generation_config: { thinking_level: "low" },
+        store: false,
+        response_format: {
+          type: "text",
+          mime_type: "application/json",
+          schema: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                dayName: { type: "string" },
+                title: { type: "string" },
+                niche: { type: "string" },
+                format: { type: "string", enum: ["Photo Post", "Reel", "Carousel", "Story Series"] },
+                hookLine: { type: "string" },
+                brief: { type: "string" },
+                bestTime: { type: "string" },
+                photoKey: { type: "string", enum: [...VALID_PHOTO_KEYS] },
+                hashtags: { type: "array", items: { type: "string" } },
+              },
+              required: ["dayName", "title", "niche", "format", "hookLine", "brief", "bestTime", "photoKey", "hashtags"],
+            },
+          },
+        },
+      });
+
+    const days = safeJsonParse<Array<Record<string, unknown>>>(
+      interaction.output_text,
+      "Unable to parse the 7-day plan. Please try again.",
+    );
+
+    res.json({
+      aiProvider: interaction.provider,
+      trendSummary: trendData.brief,
+      checkedAt: trendData.checkedAt,
+      sources: trendData.sources,
+      days: days.slice(0, 7).map((item, idx) => ({
+        ...item,
+        dayName: cleanDates[idx]?.dayName || String(item.dayName || `Day ${idx + 1}`),
+        dateLabel: cleanDates[idx]?.dateLabel || `Day ${idx + 1}`,
+        photoKey: VALID_PHOTO_KEYS.includes(item.photoKey as (typeof VALID_PHOTO_KEYS)[number])
+          ? item.photoKey
+          : VALID_PHOTO_KEYS[idx % VALID_PHOTO_KEYS.length],
+      })),
+    });
+  } catch (error) {
+    logServerError("generate-week error", error);
+    const { status, message } = parseGeminiError(error);
+    res.status(status).json({ error: message });
+  }
+});
+
+app.get("/api/health", (_req, res) => {
+  res.json({ status: "ok" });
+});
+
+async function startServer() {
+  const isProd = process.env.NODE_ENV === "production";
+  const distPath = path.resolve(__dirname, "dist");
+
+  if (!isProd) {
+    const { createServer: createViteServer } = await import("vite");
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: "spa",
+    });
+    app.use(vite.middlewares);
+  } else if (fs.existsSync(distPath)) {
+    app.use(express.static(distPath));
+    app.get("*", (_req, res) => {
+      res.sendFile(path.join(distPath, "index.html"));
+    });
+  }
+
+  app.listen(PORT, "0.0.0.0", () => {
+    console.log(`Roshni Studio server running on http://localhost:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error("Failed to start server:", err);
+  process.exit(1);
+});

@@ -1,0 +1,9 @@
+{
+  "appId": "com.narayan.roshnistudio",
+  "appName": "Roshni Studio",
+  "webDir": "dist",
+  "server": {
+    "androidScheme": "https",
+    "cleartext": false
+  }
+}
