@@ -1,0 +1,26 @@
+name: Keep Render backend awake
+
+# Render free web services sleep after 15 minutes without traffic.
+# This workflow pings the backend health endpoint every 10 minutes so the
+# server (and the Instagram post scheduler inside it) stays awake.
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Ping backend health endpoint
+        run: |
+          url="https://roshni-studio-api.onrender.com/api/health"
+          echo "Pinging $url at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          response=$(curl -fsS --max-time 90 --retry 2 --retry-delay 10 "$url")
+          echo "Response: $response"
+          echo "$response" | grep -q '"status":"ok"'
+          echo "Backend is awake."
