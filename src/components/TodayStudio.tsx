@@ -40,18 +40,20 @@ interface TodayStudioProps {
   isGenerating: boolean;
   generationStage: string | null;
   isCheckingTrends: boolean;
-  liveTrendPreview: { brief: string; sources: TrendSource[]; checkedAt: string } | null;
+  liveTrendPreview: { brief: string; news?: string; githubTrends?: string; sources: TrendSource[]; checkedAt: string } | null;
   discoveredIdeas: {
     niches: Array<{ name: string; audience: string; gap: string; competition: string; opportunity: string }>;
     ideas: Array<{ title: string; format: string; hook: string; visualConcept: string; captionAngle: string; audienceTrigger: string; researchConnection: string; evidenceLabel: string }>;
     originalityNote: string;
-    research: { brief: string; sources: TrendSource[]; checkedAt: string };
+    research: { brief: string; news?: string; githubTrends?: string; sources: TrendSource[]; checkedAt: string };
   } | null;
   isDiscoveringIdeas: boolean;
   onDiscoverIdeas: (params: { niche: string; language: LanguageOption; format: PostFormat; customTopic: string }) => void;
   referenceImage: ReferenceImagePayload | null;
   errorMessage: string | null;
   onDismissError: () => void;
+  noticeMessage: string | null;
+  onDismissNotice: () => void;
   onSetReferenceImage: (ref: ReferenceImagePayload | null) => void;
   onCheckTrends: (params: {
     niche: string;
@@ -96,6 +98,8 @@ export function TodayStudio({
   referenceImage,
   errorMessage,
   onDismissError,
+  noticeMessage,
+  onDismissNotice,
   onSetReferenceImage,
   onCheckTrends,
   onGenerate,
@@ -203,7 +207,7 @@ export function TodayStudio({
       {errorMessage && (
         <div
           role="alert"
-          className="flex items-start justify-between gap-4 rounded-xl border border-[#e8b4c0] bg-[#fcf1f4] px-5 py-4 text-sm text-[#7f1d35]"
+          className="flex items-start justify-between gap-4 rounded-2xl border border-[#f2c6d1] bg-[#fdf1f4]/90 backdrop-blur px-5 py-4 text-sm text-[#7f1d35] shadow-[0_12px_28px_-20px_rgba(168,37,67,0.6)]"
         >
           <span>{errorMessage}</span>
           <button
@@ -216,37 +220,61 @@ export function TodayStudio({
         </div>
       )}
 
+      {noticeMessage && (
+        <div
+          role="status"
+          className="flex items-start justify-between gap-4 rounded-2xl border border-[#ecd9a0] bg-[#fff9e6]/95 backdrop-blur px-5 py-4 text-sm text-[#6b4e00] shadow-[0_12px_28px_-20px_rgba(107,78,0,0.45)]"
+        >
+          <span>{noticeMessage}</span>
+          <button
+            type="button"
+            onClick={onDismissNotice}
+            className="text-xs font-semibold underline underline-offset-2 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
       {/* Hero Split — Left: Controls & Daily Brief | Right: 4:5 Instagram Preview */}
       <section className="grid grid-cols-1 lg:grid-cols-12 gap-10 lg:gap-12 items-stretch">
         <div className="lg:col-span-7 flex flex-col justify-between space-y-8">
           <div className="space-y-4">
-            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs font-medium text-[#5c5c66] tabular-nums">
-              <span>{getTodayDisplayLabel()}</span>
-              <span aria-hidden="true">·</span>
-              <span>{post.format}</span>
-              <span aria-hidden="true">·</span>
-              <span>Best time {post.bestTime}</span>
+            <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-[#615c69] tabular-nums">
+              <span className="inline-flex items-center gap-1.5 rounded-full bg-[#c83254]/8 text-[#a82543] px-3 py-1.5">
+                <span className="w-1.5 h-1.5 rounded-full bg-[#c83254]" />
+                {getTodayDisplayLabel()}
+              </span>
+              <span className="inline-flex items-center rounded-full bg-white/80 border border-[#16131a]/8 px-3 py-1.5">
+                {post.format}
+              </span>
+              <span className="inline-flex items-center rounded-full bg-white/80 border border-[#16131a]/8 px-3 py-1.5">
+                Best time {post.bestTime}
+              </span>
             </div>
 
-            <h1 className="font-display text-[clamp(2.15rem,3.8vw,3.35rem)] leading-[1.08] font-medium tracking-[-0.02em] text-[#141416]">
+            <h1 className="font-display text-[clamp(2.4rem,4.4vw,4rem)] leading-[1.02] font-semibold tracking-[-0.035em] text-[#16131a]">
               {post.title}
             </h1>
 
-            <p className="text-base md:text-lg text-[#45454d] leading-relaxed max-w-xl">
+            <p className="text-[17px] md:text-lg text-[#4b4653] leading-relaxed max-w-xl">
               {post.hookLine}
             </p>
           </div>
 
           <form
             onSubmit={handleSubmit}
-            className="rounded-2xl border border-[#e4e4e8] bg-white p-6 space-y-5"
+            className="studio-card p-6 md:p-7 space-y-5"
           >
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <span className="text-sm font-semibold text-[#141416]">
+              <span className="flex items-center gap-2 text-sm font-semibold text-[#16131a]">
+                <span className="grid place-items-center w-7 h-7 rounded-lg bg-[#c83254]/10 text-[#c83254]">
+                  <Sparkles className="w-3.5 h-3.5" />
+                </span>
                 Aaj ka trend-checked post banao
               </span>
               <div
-                className="inline-flex items-center p-1 rounded-lg bg-[#f2f2f4]"
+                className="inline-flex items-center p-1 rounded-full bg-[#f3f0ee] border border-[#16131a]/5"
                 role="tablist"
                 aria-label="Post language"
               >
@@ -257,10 +285,10 @@ export function TodayStudio({
                     role="tab"
                     aria-selected={language === lang}
                     onClick={() => setLanguage(lang)}
-                    className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    className={`px-3.5 py-1.5 text-xs font-semibold rounded-full transition-all whitespace-nowrap shrink-0 cursor-pointer ${
                       language === lang
-                        ? "bg-white text-[#141416] shadow-xs"
-                        : "text-[#5c5c66] hover:text-[#141416]"
+                        ? "bg-white text-[#16131a] shadow-[0_2px_8px_-4px_rgba(22,19,26,0.35)]"
+                        : "text-[#615c69] hover:text-[#16131a]"
                     }`}
                   >
                     {lang}
@@ -275,7 +303,7 @@ export function TodayStudio({
                 <select
                   value={niche}
                   onChange={(e) => setNiche(e.target.value)}
-                  className="w-full h-10 rounded-lg border border-[#e4e4e8] bg-[#fafafa] px-3 text-sm text-[#141416] focus:outline-none focus:ring-2 focus:ring-[#c83254]/30 focus:border-[#c83254]"
+                  className="studio-field w-full h-11 rounded-xl px-3.5 text-sm text-[#16131a]"
                 >
                   {NICHES.map((item) => (
                     <option key={item} value={item}>
@@ -290,7 +318,7 @@ export function TodayStudio({
                 <select
                   value={mood}
                   onChange={(e) => setMood(e.target.value)}
-                  className="w-full h-10 rounded-lg border border-[#e4e4e8] bg-[#fafafa] px-3 text-sm text-[#141416] focus:outline-none focus:ring-2 focus:ring-[#c83254]/30 focus:border-[#c83254]"
+                  className="studio-field w-full h-11 rounded-xl px-3.5 text-sm text-[#16131a]"
                 >
                   {MOODS.map((item) => (
                     <option key={item} value={item}>
@@ -305,7 +333,7 @@ export function TodayStudio({
                 <select
                   value={format}
                   onChange={(e) => setFormat(e.target.value as PostFormat)}
-                  className="w-full h-10 rounded-lg border border-[#e4e4e8] bg-[#fafafa] px-3 text-sm text-[#141416] focus:outline-none focus:ring-2 focus:ring-[#c83254]/30 focus:border-[#c83254]"
+                  className="studio-field w-full h-11 rounded-xl px-3.5 text-sm text-[#16131a]"
                 >
                   {FORMATS.map((item) => (
                     <option key={item} value={item}>
@@ -325,12 +353,12 @@ export function TodayStudio({
                 value={customTopic}
                 onChange={(e) => setCustomTopic(e.target.value)}
                 placeholder="Leave blank to pick directly from today's trending ideas..."
-                className="w-full h-10 rounded-lg border border-[#e4e4e8] bg-[#fafafa] px-3.5 text-sm text-[#141416] placeholder:text-[#787882] focus:outline-none focus:ring-2 focus:ring-[#c83254]/30 focus:border-[#c83254]"
+                className="studio-field w-full h-11 rounded-xl px-3.5 text-sm text-[#16131a] placeholder:text-[#8b8592]"
               />
             </label>
 
             {/* Reference Image Attachment */}
-            <div className="rounded-xl border border-dashed border-[#d4d4dc] bg-[#fafafa] p-3.5">
+            <div className="rounded-2xl border border-dashed border-[#16131a]/15 bg-[#fbf9f8] p-4">
               {referenceImage ? (
                 <div className="flex items-center justify-between gap-3">
                   <div className="flex items-center gap-3 min-w-0">
@@ -407,7 +435,7 @@ export function TodayStudio({
               <button
                 type="submit"
                 disabled={isGenerating}
-                className="inline-flex items-center justify-center gap-2 rounded-lg bg-[#c83254] px-5 py-2.5 text-sm font-semibold text-white hover:bg-[#a82543] disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                className="studio-btn-primary inline-flex items-center justify-center gap-2 rounded-xl px-5 py-3 text-sm font-semibold text-white disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer"
               >
                 {isGenerating ? (
                   <>
@@ -426,7 +454,7 @@ export function TodayStudio({
                 type="button"
                 disabled={isCheckingTrends || isGenerating}
                 onClick={() => onCheckTrends({ niche, language, format, customTopic })}
-                className="inline-flex items-center justify-center gap-2 rounded-lg border border-[#e4e4e8] bg-white px-4 py-2.5 text-sm font-medium text-[#141416] hover:bg-[#f2f2f4] disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                className="studio-btn-ghost inline-flex items-center justify-center gap-2 rounded-xl px-4 py-3 text-sm font-semibold text-[#16131a] disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer"
               >
                 {isCheckingTrends ? (
                   <RefreshCw className="w-4 h-4 animate-spin" />
@@ -440,7 +468,7 @@ export function TodayStudio({
                 type="button"
                 disabled={isDiscoveringIdeas || isGenerating || isCheckingTrends}
                 onClick={() => onDiscoverIdeas({ niche, language, format, customTopic })}
-                className="inline-flex items-center justify-center gap-2 rounded-lg border border-[#c83254]/30 bg-[#fff7f8] px-4 py-2.5 text-xs font-semibold text-[#a82543] hover:bg-[#fce9ed] disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                className="inline-flex items-center justify-center gap-2 rounded-xl border border-[#c83254]/25 bg-gradient-to-b from-[#fff7f8] to-[#fcebee] px-4 py-3 text-xs font-semibold text-[#a82543] hover:border-[#c83254]/45 disabled:opacity-60 transition-all whitespace-nowrap shrink-0 cursor-pointer"
               >
                 {isDiscoveringIdeas ? (
                   <RefreshCw className="w-4 h-4 animate-spin" />
@@ -453,10 +481,10 @@ export function TodayStudio({
               <button
                 type="button"
                 onClick={() => onSavePost(post)}
-                className={`inline-flex items-center justify-center gap-2 rounded-lg border px-4 py-2.5 text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                className={`inline-flex items-center justify-center gap-2 rounded-xl border px-4 py-3 text-sm font-semibold transition-all whitespace-nowrap shrink-0 cursor-pointer ${
                   isSaved
-                    ? "border-[#141416] bg-[#141416] text-white"
-                    : "border-[#e4e4e8] bg-white text-[#141416] hover:bg-[#f2f2f4]"
+                    ? "border-[#16131a] bg-[#16131a] text-white shadow-[0_10px_20px_-14px_rgba(22,19,26,0.9)]"
+                    : "studio-btn-ghost text-[#16131a]"
                 }`}
               >
                 <Bookmark className={`w-4 h-4 ${isSaved ? "fill-current" : ""}`} />
@@ -468,7 +496,7 @@ export function TodayStudio({
 
         {/* Right: Matched Lookbook Photo Preview */}
         <div className="lg:col-span-5 flex flex-col space-y-4">
-          <div className="relative flex-1 min-h-[420px] rounded-2xl overflow-hidden bg-[#f2f2f4] border border-[#e4e4e8]">
+          <div className="relative flex-1 min-h-[440px] rounded-[1.75rem] overflow-hidden bg-[#f3f0ee] border border-[#16131a]/8 shadow-[0_34px_70px_-34px_rgba(22,19,26,0.55)]">
             <ResilientImage
               src={previewSrc}
               alt={activePhoto.alt}
@@ -476,7 +504,7 @@ export function TodayStudio({
               className="w-full h-full object-cover object-center lg:absolute lg:inset-0"
             />
             {showOverlayPreview && post.overlayText && (
-              <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/75 via-black/35 to-transparent p-6 pt-20">
+              <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/85 via-black/40 to-transparent p-7 pt-28">
                 <p className="font-display text-xl md:text-2xl leading-snug text-white font-medium">
                   {post.overlayText}
                 </p>
@@ -568,7 +596,20 @@ export function TodayStudio({
             </div>
           </div>
 
-          <div className="rounded-xl border border-[#e4e4e8] bg-white p-5 space-y-2">
+          {discoveredIdeas.research.news && (
+            <div className="rounded-2xl border border-[#ecd9a0] bg-[#fff9e6]/95 p-5 space-y-2">
+              <h3 className="text-sm font-semibold text-[#6b4e00]">Trending &amp; Viral News</h3>
+              <p className="text-sm text-[#45454d] whitespace-pre-line leading-relaxed">{discoveredIdeas.research.news}</p>
+            </div>
+          )}
+          {discoveredIdeas.research.githubTrends && (
+            <div className="rounded-2xl border border-[#c9d6ee] bg-[#f2f6fd] p-5 space-y-2">
+              <h3 className="text-sm font-semibold text-[#1f3a6b]">Trending GitHub Repos &amp; Ideas</h3>
+              <p className="text-sm text-[#3d4658] whitespace-pre-line leading-relaxed">{discoveredIdeas.research.githubTrends}</p>
+            </div>
+          )}
+
+          <div className="studio-card p-5 space-y-2">
             <h3 className="text-sm font-semibold text-[#141416]">What the live research found</h3>
             <p className="text-sm text-[#45454d] whitespace-pre-line leading-relaxed">{discoveredIdeas.research.brief}</p>
             {discoveredIdeas.research.sources.length > 0 && (
@@ -588,7 +629,7 @@ export function TodayStudio({
             <h3 className="font-display text-xl font-medium text-[#141416]">Niche opportunities</h3>
             <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
               {discoveredIdeas.niches.map((item, index) => (
-                <article key={`${item.name}-${index}`} className="rounded-xl border border-[#e4e4e8] bg-white p-4 space-y-2">
+                <article key={`${item.name}-${index}`} className="rounded-2xl border border-[#16131a]/8 bg-white p-4 space-y-2 shadow-[0_10px_24px_-20px_rgba(22,19,26,0.35)]">
                   <h4 className="text-sm font-semibold text-[#141416]">{item.name}</h4>
                   <p className="text-xs text-[#5c5c66]"><b>Audience:</b> {item.audience}</p>
                   <p className="text-xs text-[#45454d]"><b>Content gap:</b> {item.gap}</p>
@@ -605,7 +646,7 @@ export function TodayStudio({
             <h3 className="font-display text-xl font-medium text-[#141416]">Research-backed post &amp; image ideas</h3>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               {discoveredIdeas.ideas.map((idea, index) => (
-                <article key={`${idea.title}-${index}`} className="rounded-xl border border-[#e4e4e8] bg-white p-4 space-y-2">
+                <article key={`${idea.title}-${index}`} className="rounded-2xl border border-[#16131a]/8 bg-white p-4 space-y-2 shadow-[0_10px_24px_-20px_rgba(22,19,26,0.35)]">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <h4 className="text-sm font-semibold text-[#141416]">{idea.title}</h4>
                     <span className="rounded-full bg-[#f2f2f4] px-2 py-1 text-[10px] font-medium text-[#555560]">{idea.format}</span>
@@ -644,6 +685,20 @@ export function TodayStudio({
           {post.trendInsights ? (
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
               <div className="lg:col-span-7 space-y-4">
+                {(post.trendInsights.news || liveTrendPreview?.news) && (
+                  <div className="rounded-xl border border-[#e8d18a] bg-[#fff9e6] p-4 space-y-1.5">
+                    <h3 className="text-xs font-semibold text-[#6b4e00]">Trending &amp; Viral News</h3>
+                    <p className="text-sm text-[#45454d] whitespace-pre-line leading-relaxed">
+                      {post.trendInsights.news || liveTrendPreview?.news}
+                    </p>
+                  </div>
+                )}
+                {liveTrendPreview?.githubTrends && (
+                  <div className="rounded-2xl border border-[#c9d6ee] bg-[#f2f6fd] p-4 space-y-1.5">
+                    <h3 className="text-xs font-semibold text-[#1f3a6b]">Trending GitHub Repos &amp; Ideas</h3>
+                    <p className="text-sm text-[#3d4658] whitespace-pre-line leading-relaxed">{liveTrendPreview.githubTrends}</p>
+                  </div>
+                )}
                 <p className="text-[15px] text-[#28282e] leading-relaxed">
                   {post.trendInsights.summary}
                 </p>
@@ -655,7 +710,7 @@ export function TodayStudio({
                 )}
 
                 {post.trendInsights.referenceBreakdown && (
-                  <div className="rounded-xl border border-[#e4e4e8] bg-white p-4 flex items-start gap-4">
+                  <div className="studio-card p-4 flex items-start gap-4">
                     {post.referenceImageUrl && (
                       <div className="w-14 h-16 rounded-lg overflow-hidden shrink-0 bg-[#f2f2f4]">
                         <img
@@ -725,7 +780,19 @@ export function TodayStudio({
             </div>
           ) : liveTrendPreview ? (
             <div className="space-y-4">
-              <div className="rounded-xl border border-[#e4e4e8] bg-white p-5 text-sm text-[#323238] whitespace-pre-line leading-relaxed">
+              {liveTrendPreview.news && (
+                <div className="rounded-xl border border-[#e8d18a] bg-[#fff9e6] p-5 space-y-1.5">
+                  <h3 className="text-xs font-semibold text-[#6b4e00]">Trending &amp; Viral News</h3>
+                  <p className="text-sm text-[#45454d] whitespace-pre-line leading-relaxed">{liveTrendPreview.news}</p>
+                </div>
+              )}
+              {liveTrendPreview.githubTrends && (
+                <div className="rounded-2xl border border-[#c9d6ee] bg-[#f2f6fd] p-5 space-y-1.5">
+                  <h3 className="text-xs font-semibold text-[#1f3a6b]">Trending GitHub Repos &amp; Ideas</h3>
+                  <p className="text-sm text-[#3d4658] whitespace-pre-line leading-relaxed">{liveTrendPreview.githubTrends}</p>
+                </div>
+              )}
+              <div className="studio-card p-5 text-sm text-[#323238] whitespace-pre-line leading-relaxed">
                 {liveTrendPreview.brief}
               </div>
               {liveTrendPreview.sources.length > 0 && (
@@ -797,7 +864,7 @@ export function TodayStudio({
             onChange={(e) => onUpdatePost({ ...post, caption: e.target.value })}
             rows={7}
             aria-label="Instagram caption editor"
-            className="w-full rounded-xl border border-[#e4e4e8] bg-white p-5 text-[15px] leading-relaxed text-[#141416] focus:outline-none focus:ring-2 focus:ring-[#c83254]/25 focus:border-[#c83254] resize-y"
+            className="studio-field w-full rounded-2xl p-5 text-[15px] leading-relaxed text-[#16131a] resize-y"
           />
 
           <div className="flex flex-wrap items-center gap-2 pt-1">
@@ -934,7 +1001,7 @@ export function TodayStudio({
         </div>
 
         {/* Ready-to-copy AI Image Prompt */}
-        <div className="rounded-2xl border border-[#e4e4e8] bg-white p-6 space-y-3">
+        <div className="studio-card p-6 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
               <h3 className="text-sm font-semibold text-[#141416]">
@@ -957,6 +1024,106 @@ export function TodayStudio({
             {post.photoGuide.imagePrompt}
           </p>
         </div>
+
+        {/* Complete Reel / Video Script */}
+        {post.videoScript && (
+          <div className="studio-card p-6 space-y-5">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <p className="text-xs font-semibold uppercase tracking-[0.12em] text-[#c83254]">Complete Reel / Video Script</p>
+                <h3 className="font-display text-xl font-medium text-[#141416] mt-1">
+                  {post.videoScript.title}
+                </h3>
+                <p className="text-xs text-[#5c5c66] mt-1 tabular-nums">
+                  {post.videoScript.duration} · {post.videoScript.audioSuggestion}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() =>
+                  copyText(
+                    "video-script",
+                    [
+                      post.videoScript!.title,
+                      `Duration: ${post.videoScript!.duration}`,
+                      `Hook: ${post.videoScript!.hook}`,
+                      `Voiceover:\n${post.videoScript!.voiceover}`,
+                      ...post.videoScript!.scenes.map(
+                        (s) => `${s.time} | ${s.visual} | VO: ${s.voiceover} | Text: ${s.onScreenText} | ${s.action}`,
+                      ),
+                      `B-roll: ${post.videoScript!.bRoll.join("; ")}`,
+                      `CTA: ${post.videoScript!.callToAction}`,
+                      `Editing: ${post.videoScript!.editingNotes}`,
+                    ].join("\n"),
+                    "Video script",
+                  )
+                }
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#e4e4e8] bg-[#fafafa] px-3.5 py-2 text-xs font-semibold text-[#141416] hover:bg-[#f2f2f4] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                {copiedKey === "video-script" ? <Check className="w-3.5 h-3.5 text-[#1f6f43]" /> : <Copy className="w-3.5 h-3.5" />}
+                {copiedKey === "video-script" ? "Copied" : "Copy Full Script"}
+              </button>
+            </div>
+
+            <div className="rounded-lg bg-[#fff7f8] border border-[#c83254]/20 p-4">
+              <p className="text-xs font-semibold text-[#a82543]">First 3-second hook</p>
+              <p className="text-sm text-[#323238] mt-1 leading-relaxed">{post.videoScript.hook}</p>
+            </div>
+
+            <div>
+              <div className="flex items-center justify-between gap-3">
+                <h4 className="text-sm font-semibold text-[#141416]">Full voiceover</h4>
+                <button
+                  type="button"
+                  onClick={() => copyText("video-vo", post.videoScript!.voiceover, "Voiceover")}
+                  className="text-xs font-semibold text-[#c83254] hover:text-[#a82543] whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  {copiedKey === "video-vo" ? "Copied" : "Copy Voiceover"}
+                </button>
+              </div>
+              <p className="text-sm text-[#323238] whitespace-pre-line leading-relaxed mt-2">{post.videoScript.voiceover}</p>
+            </div>
+
+            <div>
+              <h4 className="text-sm font-semibold text-[#141416] mb-2">Scene-by-scene breakdown</h4>
+              <ol className="divide-y divide-[#e4e4e8] border-t border-[#e4e4e8]">
+                {post.videoScript.scenes.map((scene, idx) => (
+                  <li key={idx} className="py-3.5 grid grid-cols-1 md:grid-cols-12 gap-x-4 gap-y-1 text-sm">
+                    <span className="md:col-span-2 font-mono text-xs text-[#c83254] pt-0.5 tabular-nums">{scene.time}</span>
+                    <div className="md:col-span-10 space-y-1 text-[#323238] leading-relaxed">
+                      <p><b className="text-[#141416]">Visual:</b> {scene.visual}</p>
+                      <p><b className="text-[#141416]">Voiceover:</b> {scene.voiceover}</p>
+                      <p><b className="text-[#141416]">On-screen text:</b> {scene.onScreenText}</p>
+                      <p className="text-xs text-[#5c5c66]"><b>Camera / cut:</b> {scene.action}</p>
+                    </div>
+                  </li>
+                ))}
+              </ol>
+            </div>
+
+            {post.videoScript.bRoll.length > 0 && (
+              <div>
+                <h4 className="text-sm font-semibold text-[#141416] mb-2">Supporting b-roll shots</h4>
+                <ul className="list-disc pl-5 space-y-1 text-sm text-[#45454d] leading-relaxed">
+                  {post.videoScript.bRoll.map((shot, idx) => (
+                    <li key={idx}>{shot}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-sm">
+              <div className="border-t border-[#e4e4e8] pt-3">
+                <h4 className="text-xs font-semibold text-[#141416]">Call to action</h4>
+                <p className="text-[#45454d] mt-1 leading-relaxed">{post.videoScript.callToAction}</p>
+              </div>
+              <div className="border-t border-[#e4e4e8] pt-3">
+                <h4 className="text-xs font-semibold text-[#141416]">Editing notes</h4>
+                <p className="text-[#45454d] mt-1 leading-relaxed">{post.videoScript.editingNotes}</p>
+              </div>
+            </div>
+          </div>
+        )}
 
         {/* Reel + Story row */}
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-10 pt-2">

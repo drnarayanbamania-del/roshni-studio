@@ -16,3 +16,5 @@ services:
         sync: false
       - key: OPENROUTER_FREE_MODEL
         value: openrouter/free
+      - key: OPENROUTER_RESEARCH_MODEL
+        sync: false

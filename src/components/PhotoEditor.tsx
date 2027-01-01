@@ -382,7 +382,7 @@ export function PhotoEditor({
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 items-start">
         {/* Left: Live Canvas Preview */}
         <div className="lg:col-span-6 flex flex-col items-center space-y-5">
-          <div className="w-full flex items-center justify-center rounded-2xl border border-[#e4e4e8] bg-[#f2f2f4] p-5 md:p-8">
+          <div className="w-full flex items-center justify-center rounded-[1.75rem] border border-[#16131a]/8 bg-[#f3f0ee] p-5 md:p-8 shadow-[0_28px_60px_-34px_rgba(22,19,26,0.45)]">
             <canvas
               ref={canvasRef}
               className="w-full h-auto max-h-[600px] object-contain rounded-lg shadow-md"
@@ -416,7 +416,7 @@ export function PhotoEditor({
         </div>
 
         {/* Right: Studio Controls */}
-        <div className="lg:col-span-6 rounded-2xl border border-[#e4e4e8] bg-white p-6 space-y-6">
+        <div className="studio-card lg:col-span-6 p-6 space-y-6">
           {/* Mode + Aspect Row */}
           <div className="flex flex-wrap items-center justify-between gap-4 pb-5 border-b border-[#e4e4e8]">
             <div className="inline-flex items-center p-1 rounded-lg bg-[#f2f2f4]">

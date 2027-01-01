@@ -135,7 +135,7 @@ export function SavedVault({
 
       {/* Saved Grid */}
       {filtered.length === 0 ? (
-        <div className="rounded-2xl border border-[#e4e4e8] bg-white px-6 py-16 text-center space-y-2">
+        <div className="studio-card px-6 py-16 text-center space-y-2">
           <p className="font-display text-xl text-[#141416]">No saved posts match yet</p>
           <p className="text-sm text-[#5c5c66]">
             Generate a daily post in Today&apos;s Studio and click Save Post to keep it here.
@@ -149,7 +149,7 @@ export function SavedVault({
             return (
               <article
                 key={post.id}
-                className="flex flex-col rounded-2xl border border-[#e4e4e8] bg-white overflow-hidden"
+                className="studio-card flex flex-col overflow-hidden"
               >
                 <button
                   type="button"

@@ -27,7 +27,15 @@ const allowedOrigins = (process.env.CORS_ORIGINS || "")
 app.use(cors({
   origin(origin, callback) {
     // Native Capacitor requests may omit Origin on some Android versions.
-    if (!origin || origin === "capacitor://localhost" || origin === "https://localhost" || allowedOrigins.includes(origin)) {
+    const isLocalDevOrigin =
+      process.env.NODE_ENV !== "production" && /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin || "");
+    if (
+      !origin ||
+      origin === "capacitor://localhost" ||
+      origin === "https://localhost" ||
+      allowedOrigins.includes(origin) ||
+      isLocalDevOrigin
+    ) {
       callback(null, true);
       return;
     }
@@ -53,10 +61,16 @@ function parseGeminiError(error: unknown): { status: number; message: string } {
       message: "Please set a valid GEMINI_API_KEY in the server environment (Render > Environment) and try again.",
     };
   }
+  if (rawMessage.includes("second model")) {
+    return { status: status >= 400 && status < 600 ? status : 500, message: rawMessage.split("\n")[0].slice(0, 320) };
+  }
   if (rawMessage.includes("RESOURCE_EXHAUSTED") || status === 429) {
+    const hasFallback = Boolean(process.env.OPENROUTER_API_KEY);
     return {
       status: 429,
-      message: "Rate limit reached right now. Please wait a few seconds and try again.",
+      message: hasFallback
+        ? "Gemini quota exhausted and the second model is temporarily unavailable. Please try again in a moment."
+        : "Gemini quota exhausted and no second model is configured. Add OPENROUTER_API_KEY in Render environment.",
     };
   }
   if (status === 400 && rawMessage.toLowerCase().includes("api key")) {
@@ -98,6 +112,23 @@ function safeJsonParse<T>(text: string | undefined, fallbackError: string): T {
   }
 }
 
+function isQuotaExhaustedError(error: unknown): boolean {
+  const err = error as { status?: number; code?: number; message?: string };
+  const status = Number(err?.status || err?.code || 0);
+  const message = String(err?.message || "");
+  return (
+    status === 429 ||
+    message.includes("RESOURCE_EXHAUSTED") ||
+    message.includes("exceeded your current quota")
+  );
+}
+
+function buildFallbackNotice(error: unknown): string {
+  return isQuotaExhaustedError(error)
+    ? "Gemini quota exhausted — shifted to second model (OpenRouter)."
+    : "Gemini is unavailable right now — shifted to second model (OpenRouter).";
+}
+
 async function createWithRetry<T>(fn: () => Promise<T>, maxRetries = 2): Promise<T> {
   let lastError: unknown;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
@@ -125,7 +156,9 @@ async function createWithRetry<T>(fn: () => Promise<T>, maxRetries = 2): Promise
  * research is intentionally excluded: it requires Gemini's Google Search tool,
  * and we must never replace failed live research with invented trends.
  */
-async function createWithProviderFallback(params: any): Promise<{ output_text: string; provider: "gemini" | "openrouter" }> {
+async function createWithProviderFallback(
+  params: any,
+): Promise<{ output_text: string; provider: "gemini" | "openrouter"; fallbackNotice?: string }> {
   try {
     const result = await createWithRetry(() => ai.interactions.create(params));
     const output = String(result?.output_text || "").trim();
@@ -134,6 +167,9 @@ async function createWithProviderFallback(params: any): Promise<{ output_text: s
   } catch (geminiError) {
     const openRouterKey = process.env.OPENROUTER_API_KEY;
     if (!openRouterKey) throw geminiError;
+
+    const notice = buildFallbackNotice(geminiError);
+    const failingStatus = Number((geminiError as { status?: number })?.status || 500);
 
     const inputParts: Array<{ type?: string; text?: string; mime_type?: string; data?: string }> =
       Array.isArray(params.input) ? params.input : [{ type: "text", text: String(params.input ?? "") }];
@@ -172,16 +208,17 @@ async function createWithProviderFallback(params: any): Promise<{ output_text: s
         messages,
         temperature: 0.7,
         max_tokens: 8192,
+        reasoning: { effort: "low" },
         ...(schema ? { response_format: { type: "json_object" } } : {}),
       }),
-      signal: AbortSignal.timeout(90_000),
+      signal: AbortSignal.timeout(120_000),
     });
 
     const payload = await response.json().catch(() => ({} as any));
     if (!response.ok) {
       const detail = payload?.error?.message || `OpenRouter returned HTTP ${response.status}`;
-      const error = new Error(`Gemini failed and free-model fallback also failed: ${detail}`) as Error & { status?: number };
-      error.status = response.status;
+      const error = new Error(`Gemini quota/model issue and second model (OpenRouter) also failed: ${detail}`) as Error & { status?: number };
+      error.status = failingStatus >= 400 && failingStatus < 600 ? failingStatus : response.status;
       throw error;
     }
 
@@ -191,9 +228,13 @@ async function createWithProviderFallback(params: any): Promise<{ output_text: s
       : Array.isArray(content)
         ? content.map((item: any) => item?.text || "").join("\n").trim()
         : "";
-    if (!output) throw new Error("Gemini failed and OpenRouter returned an empty response.");
+    if (!output) {
+      const error = new Error("Gemini quota/model issue and second model (OpenRouter) returned an empty response.") as Error & { status?: number };
+      error.status = failingStatus;
+      throw error;
+    }
     console.warn(`[AI fallback] Gemini unavailable; generated with ${payload?.model || model}.`);
-    return { output_text: output, provider: "openrouter" };
+    return { output_text: output, provider: "openrouter", fallbackNotice: notice };
   }
 }
 
@@ -263,36 +304,250 @@ function sanitizeReferenceImage(
   };
 }
 
+type TrendResearchResult = {
+  brief: string;
+  news: string;
+  githubTrends: string;
+  sources: TrendSource[];
+  checkedAt: string;
+  provider: "gemini" | "openrouter";
+  fallbackNotice?: string;
+};
+
+/** Pulls the dedicated "Trending & Viral News" section out of the research report. */
+function extractNewsSection(brief: string): string {
+  const heading = /(?:^|\n)[^\n]*(?:trending\s*(?:&|and)\s*viral\s*news)[^\n]*\n/i;
+  const match = heading.exec(brief);
+  if (!match) return "";
+  const rest = brief.slice(match.index + match[0].length);
+  const nextSection = /\n\s*(?:#{1,4}\s*)?(?:\*\*)?(?:[0-9]{1,2}[.)]\s*)?(?:\*\*)?(?:viral\s+(?:post|reel)|current\s+viral|post\s*(?:&|\/|and)\s*reel|visual\s+trends|image\s*(?:\/|and)\s*(?:photo|visual)|hooks\b|storytelling|emerging\s+sub|hashtags\b|relevant\s+hashtags)/i;
+  const stop = rest.search(nextSection);
+  return (stop === -1 ? rest : rest.slice(0, stop)).trim();
+}
+
+/** Pulls the dedicated "Trending GitHub Repos & Ideas" section out of the research report. */
+function extractGithubSection(brief: string): string {
+  const heading = /(?:^|\n)[^\n]*(?:trending\s*github\s*(?:repos(?:itories)?\s*)?(?:(?:&|and)\s*(?:content\s*)?ideas)?|github\s*trending)[^\n]*\n/i;
+  const match = heading.exec(brief);
+  if (!match) return "";
+  const rest = brief.slice(match.index + match[0].length);
+  const stop = rest.search(/\n\s*(?:#{1,4}\s*)?(?:\*\*)?(?:[0-9]{1,2}[.)]\s*)?(?:\*\*)?[A-Za-z]/);
+  return (stop === -1 ? rest : rest.slice(0, stop)).trim();
+}
+
+/**
+ * Fetches real repos from github.com/trending (plain HTTP, no AI) so the GitHub
+ * section is never empty or invented when the AI report skips it.
+ */
+async function fetchGithubTrending(limit = 8): Promise<string> {
+  try {
+    const res = await fetch("https://github.com/trending?since=daily", {
+      headers: { "User-Agent": "Mozilla/5.0 (compatible; RoshniStudio/1.0)", Accept: "text/html" },
+      signal: AbortSignal.timeout(20_000),
+    });
+    if (!res.ok) return "";
+    const html = await res.text();
+    const items: string[] = [];
+    const articleRe = /<article[^>]*class="[^"]*Box-row[^"]*"[^>]*>([\s\S]*?)<\/article>/g;
+    let m: RegExpExecArray | null;
+    while ((m = articleRe.exec(html)) && items.length < limit) {
+      const block = m[1];
+      const linkMatch = block.match(/href="\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)"/);
+      if (!linkMatch) continue;
+      const full = linkMatch[1];
+      if (full.startsWith("sponsors/")) continue;
+      const descMatch = block.match(/<p[^>]*>([\s\S]*?)<\/p>/);
+      let desc = descMatch
+        ? descMatch[1]
+            .replace(/<[^>]+>/g, " ")
+            .replace(/&amp;/g, "&")
+            .replace(/\s+/g, " ")
+            .trim()
+        : "";
+      desc = desc
+        .replace(/^Star\s+/i, "")
+        .replace(new RegExp(`^${full.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace("/", "\\s*\\/\\s*")}\\s*`, "i"), "")
+        .slice(0, 180)
+        .trim();
+      items.push(`- ${full}${desc ? ` — ${desc}` : ""} — https://github.com/${full}`);
+    }
+    return items.join("\n");
+  } catch {
+    return "";
+  }
+}
+
+function extractUrlsFromText(text: string): TrendSource[] {
+  const byUrl = new Map<string, TrendSource>();
+  const regex = /https?:\/\/[^\s)\]"'<>]+/g;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(text))) {
+    const url = match[0].replace(/[.,;:!?]+$/, "");
+    if (isSafeHttpUrl(url) && !byUrl.has(url)) {
+      byUrl.set(url, { url, title: new URL(url).hostname.replace(/^www\./, "") });
+    }
+  }
+  return Array.from(byUrl.values()).slice(0, 6);
+}
+
+/**
+ * Second-model fallback for live research. It uses OpenRouter's web-search
+ * server tool so every trend claim still comes from real search sources.
+ * If no source links come back, the request fails closed (no invented trends).
+ */
+async function runOpenRouterResearch(
+  params: { niche: string; format: string; language: string; customTopic: string; dayLabel: string },
+  prompt: string,
+  geminiError: unknown,
+): Promise<TrendResearchResult> {
+  const openRouterKey = process.env.OPENROUTER_API_KEY;
+  const failingStatus = Number((geminiError as { status?: number })?.status || 500);
+  const fail = (detail: string): Error => {
+    const error = new Error(
+      `${isQuotaExhaustedError(geminiError) ? "Gemini quota exhausted" : "Gemini unavailable"} and second model research (OpenRouter) also failed: ${detail}`,
+    ) as Error & { status?: number };
+    error.status = failingStatus >= 400 && failingStatus < 600 ? failingStatus : 502;
+    return error;
+  };
+  if (!openRouterKey) throw fail("OPENROUTER_API_KEY is not set.");
+
+  const model =
+    process.env.OPENROUTER_RESEARCH_MODEL || process.env.OPENROUTER_FREE_MODEL || "openrouter/free";
+  // Free models are slow and can return empty replies, so try twice with a focused search plan.
+  const fallbackInput = `${prompt}\n\nIMPORTANT FOR WEB SEARCH BUDGET: Make at most TWO web searches. Search 1: current news and trends for this niche (last 7-14 days, India). Search 2: GitHub Trending (github.com/trending) for relevant open-source repos. Then write the report from those results. Keep the whole report under 1100 words. Always include the real source URLs you used.`;
+
+  let lastError = "OpenRouter returned an empty response.";
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    let response: Response;
+    try {
+      response = await fetch("https://openrouter.ai/api/v1/responses", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${openRouterKey}`,
+          "Content-Type": "application/json",
+          "X-Title": "Roshni Studio",
+        },
+        body: JSON.stringify({
+          model,
+          instructions:
+            "You are a live social-media trend intelligence researcher. You MUST use the web search tool, prioritize recent dated sources and publicly accessible examples, and clearly separate observed evidence from your own analysis. Never invent view counts, engagement metrics, viral status, audio names, news, or source URLs. Start with a 'TRENDING & VIRAL NEWS' section of verified recent news, and include a 'TRENDING GITHUB REPOS & IDEAS' section from real GitHub Trending repositories. Research both post/reel concepts AND image/visual ideas. Focus on India unless the user specifies otherwise. Always cite the real source URLs you used.",
+          input: fallbackInput,
+          tools: [
+            {
+              type: "openrouter:web_search",
+              parameters: { max_results: 4, max_total_results: 10, max_uses: 2 },
+            },
+          ],
+          reasoning: { effort: "low" },
+        }),
+        signal: AbortSignal.timeout(140_000),
+      });
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : "Network error while calling OpenRouter.";
+      continue;
+    }
+
+    const data = await response.json().catch(() => ({} as any));
+    if (!response.ok) {
+      lastError = data?.error?.message || `OpenRouter returned HTTP ${response.status}`;
+      if (response.status === 401 || response.status === 403) break;
+      continue;
+    }
+
+    let brief = "";
+    const byUrl = new Map<string, TrendSource>();
+    const addSource = (rawUrl: unknown, rawTitle?: unknown) => {
+      if (typeof rawUrl !== "string" || !isSafeHttpUrl(rawUrl) || byUrl.has(rawUrl)) return;
+      let title = typeof rawTitle === "string" && rawTitle.trim() ? rawTitle.trim() : "";
+      if (!title) title = new URL(rawUrl).hostname.replace(/^www\./, "");
+      byUrl.set(rawUrl, { url: rawUrl, title: title.slice(0, 120) });
+    };
+
+    const output = Array.isArray(data?.output) ? data.output : [];
+    for (const item of output) {
+      if (item?.type === "openrouter:web_search") {
+        for (const wsSrc of Array.isArray(item?.action?.sources) ? item.action.sources : []) {
+          addSource(wsSrc?.url, wsSrc?.title);
+        }
+      }
+      if (!item || item.type !== "message" || !Array.isArray(item.content)) continue;
+      for (const part of item.content) {
+        const partText = typeof part?.text === "string" ? part.text : "";
+        if (partText) brief += (brief ? "\n" : "") + partText;
+        for (const ann of Array.isArray(part?.annotations) ? part.annotations : []) {
+          if (ann?.type === "url_citation") {
+            addSource(ann.url_citation?.url ?? ann.url, ann.url_citation?.title ?? ann.title);
+          }
+        }
+      }
+    }
+    if (!brief.trim()) brief = String(data?.output_text || "").trim();
+    brief = brief.trim();
+    for (const src of extractUrlsFromText(brief)) addSource(src.url, src.title);
+
+    if (!brief) {
+      lastError = "OpenRouter returned an empty response.";
+      continue;
+    }
+    const sources = Array.from(byUrl.values()).slice(0, 6);
+    if (sources.length === 0) {
+      lastError = "no verified source links were returned.";
+      continue;
+    }
+
+    console.warn(`[AI fallback] Gemini unavailable; live research done with ${data?.model || model}.`);
+    return {
+      brief,
+      news: extractNewsSection(brief),
+      githubTrends: extractGithubSection(brief) || (await fetchGithubTrending()),
+      sources,
+      checkedAt: new Date().toISOString(),
+      provider: "openrouter",
+      fallbackNotice: buildFallbackNotice(geminiError),
+    };
+  }
+  throw fail(lastError);
+}
+
 async function runTrendResearch(params: {
   niche: string;
   format: string;
   language: string;
   customTopic: string;
   dayLabel: string;
-}): Promise<{ brief: string; sources: TrendSource[]; checkedAt: string }> {
+}): Promise<TrendResearchResult> {
   const year = new Date().getFullYear();
   const monthYear = new Date().toLocaleDateString("en-IN", { month: "long", year: "numeric" });
   const topicFragment = params.customTopic ? ` related to "${params.customTopic}"` : "";
 
-  const interaction = await createWithRetry(() =>
-    ai.interactions.create({
+  const researchPrompt = `Search the live web for current Instagram/social content trends and trending news in ${monthYear} (${year}) for the "${params.niche}" niche and "${params.format}" format${topicFragment}.
+Research before recommending anything. Return a compact evidence-led report with EXACTLY these numbered sections, using these section titles:
+1. TRENDING & VIRAL NEWS: list 4-6 real news headlines, launches, events, or moments from the last 7-14 days that people in this niche/audience are actively talking about. For each item give the date, a one-line summary, why it matters for content, and a real source link. Only include news you actually found in search. Never invent news or links.
+2. VIRAL POST & REEL PATTERNS: current viral/high-performing post and Reel patterns, with examples where publicly discoverable.
+3. VISUAL TRENDS: current image/photo/carousel visual trends: composition, colors, lighting, styling, text overlays and design direction.
+4. HOOKS & STORYTELLING: hooks, storytelling structures and comment/save/share triggers being used.
+5. EMERGING SUB-NICHES: emerging sub-niches and underserved audience questions/content gaps.
+6. HASHTAGS & AUDIO: relevant hashtags or audio moods only when verified by current sources; do not invent exact trending audio.
+7. TRENDING GITHUB REPOS & IDEAS: check GitHub Trending (github.com/trending) and search GitHub for 3-5 currently trending open-source repositories relevant to this niche, creator tools, AI image/video tools, or viral content workflows. For each repo give the real repo name, real github.com URL, one line on what it does, and one content/video/photo idea angle we can borrow from it for this niche. Never invent repositories, star counts, or links.
+For each claim, distinguish verified source evidence from your interpretation. Mention dates/time window when available. Do not claim a post is viral or provide metrics unless the source supports it. If evidence is limited, say so explicitly. Keep the report practical and include clickable source citations.`;
+
+  let interaction: Awaited<ReturnType<typeof ai.interactions.create>>;
+  try {
+    interaction = await createWithRetry(() =>
+      ai.interactions.create({
       model: MODEL_TEXT,
       system_instruction:
-        "You are a live social-media trend intelligence researcher. You MUST use Google Search, prioritize recent dated sources and publicly accessible examples, and clearly separate observed evidence from your own analysis. Never invent view counts, engagement metrics, viral status, audio names, or source URLs. Research both post/reel concepts AND image/visual ideas. Focus on India unless the user specifies otherwise.",
-      input: `Search the live web for current Instagram/social content trends in ${monthYear} (${year}) for the "${params.niche}" niche and "${params.format}" format${topicFragment}.
-Research before recommending anything. Return a compact evidence-led report with:
-1. Current viral/high-performing post and Reel patterns, with examples where publicly discoverable.
-2. Current image/photo/carousel visual trends: composition, colors, lighting, styling, text overlays and design direction.
-3. Hooks, storytelling structures and comment/save/share triggers being used.
-4. Emerging sub-niches and underserved audience questions/content gaps.
-5. Relevant hashtags or audio moods only when verified by current sources; do not invent exact trending audio.
-6. For each claim, distinguish verified source evidence from your interpretation. Mention dates/time window when available.
-Do not claim a post is viral or provide metrics unless the source supports it. If evidence is limited, say so explicitly. Keep the report practical and include clickable source citations via Google Search.`,
-      tools: [{ type: "google_search" }],
-      generation_config: { thinking_level: "low" },
-      store: false,
-    }),
-  );
+        "You are a live social-media trend intelligence researcher. You MUST use Google Search, prioritize recent dated sources and publicly accessible examples, and clearly separate observed evidence from your own analysis. Never invent view counts, engagement metrics, viral status, audio names, news, or source URLs. Start with a 'TRENDING & VIRAL NEWS' section of verified recent news, and include a 'TRENDING GITHUB REPOS & IDEAS' section from real GitHub Trending repositories. Research both post/reel concepts AND image/visual ideas. Focus on India unless the user specifies otherwise.",
+        input: researchPrompt,
+        tools: [{ type: "google_search" }],
+        generation_config: { thinking_level: "low" },
+        store: false,
+      }),
+    );
+  } catch (geminiError) {
+    if (!process.env.OPENROUTER_API_KEY) throw geminiError;
+    return runOpenRouterResearch(params, researchPrompt, geminiError);
+  }
 
   const brief = (interaction.output_text || "").trim();
   const sources = extractUrlSources(interaction as Parameters<typeof extractUrlSources>[0]);
@@ -301,8 +556,11 @@ Do not claim a post is viral or provide metrics unless the source supports it. I
   }
   return {
     brief,
+    news: extractNewsSection(brief),
+    githubTrends: extractGithubSection(brief) || (await fetchGithubTrending()),
     sources,
     checkedAt: new Date().toISOString(),
+    provider: "gemini",
   };
 }
 
@@ -434,8 +692,12 @@ Never make up engagement figures or call a concept viral without evidence.`,
     res.json({
       ...result,
       aiProvider: interaction.provider,
+      fallbackNotice:
+        Array.from(new Set([research.fallbackNotice, interaction.fallbackNotice].filter(Boolean))).join(" ") || undefined,
       research: {
         brief: research.brief,
+        news: research.news,
+        githubTrends: research.githubTrends,
         sources: research.sources,
         checkedAt: research.checkedAt,
       },
@@ -458,6 +720,7 @@ app.post("/api/generate-post", async (req, res) => {
       dayLabel = "Today",
       referenceImage = null,
       trendBrief = "",
+      trendNews = "",
       trendSources = [],
       trendCheckedAt = "",
     } = req.body ?? {};
@@ -471,7 +734,7 @@ app.post("/api/generate-post", async (req, res) => {
     const cleanRef = sanitizeReferenceImage(referenceImage);
 
     // Always verify live trends first before creating any post or photo direction
-    let activeTrendBrief = typeof trendBrief === "string" ? trendBrief.trim().slice(0, 2400) : "";
+    let activeTrendBrief = typeof trendBrief === "string" ? trendBrief.trim().slice(0, 12000) : "";
     let activeSources: TrendSource[] = Array.isArray(trendSources)
       ? trendSources
           .filter(
@@ -487,6 +750,8 @@ app.post("/api/generate-post", async (req, res) => {
       typeof trendCheckedAt === "string" && trendCheckedAt.trim()
         ? trendCheckedAt.trim()
         : new Date().toISOString();
+    let researchNotice: string | undefined;
+    let activeTrendNews = typeof trendNews === "string" ? trendNews.trim().slice(0, 1800) : "";
 
     if (!activeTrendBrief) {
       const researched = await runTrendResearch({
@@ -497,8 +762,10 @@ app.post("/api/generate-post", async (req, res) => {
         dayLabel: cleanDay,
       });
       activeTrendBrief = researched.brief;
+      activeTrendNews = researched.news;
       activeSources = researched.sources;
       checkedAt = researched.checkedAt;
+      researchNotice = researched.fallbackNotice;
     }
 
     const languageRule =
@@ -509,7 +776,8 @@ app.post("/api/generate-post", async (req, res) => {
           : "Write all content in crisp, effortless modern English with relatable 23-year-old creator energy.";
 
     const systemInstruction = `You are a top Instagram creative director helping a stylish, relatable 23-year-old Indian woman build an organic, viral Instagram presence.
-You have already checked live trending ideas and high-view formats below — weave those trend insights naturally into the hook, format, caption pacing, photo direction, hashtags, and reel scenes.
+You have already checked live trending ideas, trending/viral news, trending GitHub repo ideas, and high-view formats below — weave those trend insights, news angles, and GitHub-inspired ideas naturally into the hook, format, caption pacing, photo direction, hashtags, and reel script.
+You must ALWAYS produce BOTH: (A) one complete photo post kit (caption, photoGuide, imagePrompt, hashtags) AND (B) one complete Reel/video script (videoScript with a full spoken voiceover, second-by-second scenes, on-screen text, b-roll, audio suggestion, editing notes and call to action).
 ${cleanRef ? "The user also attached a REFERENCE IMAGE. Study its exact outfit aesthetic, color palette, lighting mood, camera framing, background vibe, and pose energy. Adapt the new post's photoGuide and photoGuide.imagePrompt to capture that same winning visual DNA while keeping it fresh, original, and aligned with the live trends." : ""}
 Avoid cheesy clichés, avoid excessive emojis (at most 1-2 tasteful emojis in the caption), and never use hashtags inside the caption body itself (put them in the hashtags array).
 Make the photoGuide ultra-practical for shooting on a smartphone, plus include one rich copy-paste AI image generation prompt in photoGuide.imagePrompt.
@@ -521,8 +789,13 @@ Mood / Tone: ${cleanMood}
 Post Format: ${cleanFormat}
 ${cleanTopic ? `Specific Idea / Context: ${cleanTopic}` : "Pick a fresh, timely, high-save angle that resonates with women in their early 20s."}
 
+TRENDING & VIRAL NEWS TO USE (verified live search findings):
+${activeTrendNews || "See the live research report below for the trending news section."}
+
 LIVE TRENDING IDEAS & VIEW INSIGHTS TO APPLY:
 ${activeTrendBrief}
+
+Generate BOTH a complete photo post kit AND a complete Reel/video script grounded in this research. The Reel script must be ready to shoot and narrate: include a 3-second hook, full voiceover wording in the chosen language, time-stamped scenes, on-screen text, b-roll shots, audio vibe, edit notes and CTA.
 
 ${cleanRef ? "A reference image is attached above/alongside. Analyze its outfit, colors, pose, lighting, and mood carefully, fill trendInsights.referenceBreakdown clearly, and mirror its aesthetic in photoGuide and photoGuide.imagePrompt." : "No reference image was attached; set trendInsights.referenceBreakdown to an empty string."}
 
@@ -623,6 +896,52 @@ Choose photoKey as the single best match from: "cafe", "street", "ethnic", "morn
                 type: "string",
                 description: "Short breakdown of the uploaded reference image aesthetic applied to this post, or empty string if none.",
               },
+              videoScript: {
+                type: "object",
+                description: "Complete Reel/video script ready to shoot and narrate.",
+                properties: {
+                  title: { type: "string", description: "Working title of the Reel/video." },
+                  duration: { type: "string", description: "Target total duration, e.g. 30-40 seconds." },
+                  hook: { type: "string", description: "Spoken + on-screen hook for the first 3 seconds." },
+                  voiceover: {
+                    type: "string",
+                    description: "Full spoken voiceover script in the chosen language, with natural pauses/line breaks.",
+                  },
+                  scenes: {
+                    type: "array",
+                    items: {
+                      type: "object",
+                      properties: {
+                        time: { type: "string", description: "Time range, e.g. 0-3s." },
+                        visual: { type: "string", description: "What the camera shows / what she does." },
+                        voiceover: { type: "string", description: "Exact words spoken in this scene." },
+                        onScreenText: { type: "string", description: "Text overlay for this scene." },
+                        action: { type: "string", description: "Camera move, cut or transition." },
+                      },
+                      required: ["time", "visual", "voiceover", "onScreenText", "action"],
+                    },
+                  },
+                  bRoll: {
+                    type: "array",
+                    items: { type: "string" },
+                    description: "4-6 supporting b-roll shots to cut in.",
+                  },
+                  audioSuggestion: { type: "string", description: "Music/audio mood or verified trending audio type." },
+                  callToAction: { type: "string", description: "Ending CTA to drive comments/saves/follows." },
+                  editingNotes: { type: "string", description: "Pacing, captions, transitions and color edit tips." },
+                },
+                required: [
+                  "title",
+                  "duration",
+                  "hook",
+                  "voiceover",
+                  "scenes",
+                  "bRoll",
+                  "audioSuggestion",
+                  "callToAction",
+                  "editingNotes",
+                ],
+              },
             },
             required: [
               "title",
@@ -642,6 +961,7 @@ Choose photoKey as the single best match from: "cafe", "street", "ethnic", "morn
               "trendingHooks",
               "whyItWorks",
               "referenceBreakdown",
+              "videoScript",
             ],
           },
         },
@@ -656,6 +976,8 @@ Choose photoKey as the single best match from: "cafe", "street", "ethnic", "morn
 
     res.json({
       aiProvider: interaction.provider,
+      fallbackNotice:
+        Array.from(new Set([researchNotice, interaction.fallbackNotice].filter(Boolean))).join(" ") || undefined,
       post: {
         ...postFields,
         niche: cleanNiche,
@@ -667,6 +989,7 @@ Choose photoKey as the single best match from: "cafe", "street", "ethnic", "morn
           : "cafe",
         trendInsights: {
           summary: String(trendSummary || ""),
+          news: activeTrendNews || undefined,
           trendingHooks: Array.isArray(trendingHooks)
             ? trendingHooks.map((h) => String(h)).slice(0, 3)
             : [],
@@ -731,7 +1054,7 @@ app.post("/api/remix-caption", async (req, res) => {
       interaction.output_text,
       "Could not remix caption right now.",
     );
-    res.json({ ...parsed, aiProvider: interaction.provider });
+    res.json({ ...parsed, aiProvider: interaction.provider, fallbackNotice: interaction.fallbackNotice });
   } catch (error) {
     logServerError("remix-caption error", error);
     const { status, message } = parseGeminiError(error);
@@ -821,7 +1144,10 @@ For each day, choose photoKey from: "cafe", "street", "ethnic", "morning", "suns
 
     res.json({
       aiProvider: interaction.provider,
+      fallbackNotice:
+        Array.from(new Set([trendData.fallbackNotice, interaction.fallbackNotice].filter(Boolean))).join(" ") || undefined,
       trendSummary: trendData.brief,
+      trendNews: trendData.news,
       checkedAt: trendData.checkedAt,
       sources: trendData.sources,
       days: days.slice(0, 7).map((item, idx) => ({

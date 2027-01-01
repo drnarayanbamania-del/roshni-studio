@@ -10,6 +10,8 @@ interface WeeklyPlannerProps {
   isGenerating: boolean;
   errorMessage: string | null;
   onDismissError: () => void;
+  noticeMessage: string | null;
+  onDismissNotice: () => void;
   onGenerateWeek: (params: {
     primaryNiche: string;
     language: LanguageOption;
@@ -46,6 +48,8 @@ export function WeeklyPlanner({
   isGenerating,
   errorMessage,
   onDismissError,
+  noticeMessage,
+  onDismissNotice,
   onGenerateWeek,
   onCycleStatus,
   onOpenDayInStudio,
@@ -61,7 +65,7 @@ export function WeeklyPlanner({
     <div className="space-y-10">
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
-          <h1 className="font-display text-3xl md:text-4xl font-medium tracking-[-0.02em] text-[#141416]">
+          <h1 className="font-display text-4xl md:text-5xl font-semibold tracking-[-0.03em] text-[#16131a]">
             7-Day Content Plan
           </h1>
           <p className="text-sm text-[#5c5c66] mt-1.5">
@@ -79,12 +83,28 @@ export function WeeklyPlanner({
       {errorMessage && (
         <div
           role="alert"
-          className="flex items-start justify-between gap-4 rounded-xl border border-[#e8b4c0] bg-[#fcf1f4] px-5 py-4 text-sm text-[#7f1d35]"
+          className="flex items-start justify-between gap-4 rounded-2xl border border-[#f2c6d1] bg-[#fdf1f4]/90 backdrop-blur px-5 py-4 text-sm text-[#7f1d35] shadow-[0_12px_28px_-20px_rgba(168,37,67,0.6)]"
         >
           <span>{errorMessage}</span>
           <button
             type="button"
             onClick={onDismissError}
+            className="text-xs font-semibold underline underline-offset-2 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {noticeMessage && (
+        <div
+          role="status"
+          className="flex items-start justify-between gap-4 rounded-2xl border border-[#ecd9a0] bg-[#fff9e6]/95 backdrop-blur px-5 py-4 text-sm text-[#6b4e00] shadow-[0_12px_28px_-20px_rgba(107,78,0,0.45)]"
+        >
+          <span>{noticeMessage}</span>
+          <button
+            type="button"
+            onClick={onDismissNotice}
             className="text-xs font-semibold underline underline-offset-2 whitespace-nowrap shrink-0 cursor-pointer"
           >
             Dismiss
@@ -98,7 +118,7 @@ export function WeeklyPlanner({
           e.preventDefault();
           onGenerateWeek({ primaryNiche, language, goal });
         }}
-        className="rounded-2xl border border-[#e4e4e8] bg-white p-5 flex flex-col lg:flex-row lg:items-end gap-4"
+        className="studio-card p-5 md:p-6 flex flex-col lg:flex-row lg:items-end gap-4"
       >
         <label className="flex-1 space-y-1.5">
           <span className="text-xs font-medium text-[#5c5c66]">Feed Theme</span>
@@ -170,7 +190,7 @@ export function WeeklyPlanner({
       </form>
 
       {weekTrendNote && (
-        <div className="rounded-2xl border border-[#e4e4e8] bg-white p-5 space-y-3">
+        <div className="studio-card p-5 md:p-6 space-y-3">
           <div className="flex flex-wrap items-baseline justify-between gap-2">
             <h2 className="text-sm font-semibold text-[#141416]">
               Live Trends Applied to This Week

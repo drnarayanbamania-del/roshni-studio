@@ -33,6 +33,26 @@ export interface ReelIdea {
   scenes: string[];
 }
 
+export interface VideoScriptScene {
+  time: string;
+  visual: string;
+  voiceover: string;
+  onScreenText: string;
+  action: string;
+}
+
+export interface VideoScript {
+  title: string;
+  duration: string;
+  hook: string;
+  voiceover: string;
+  scenes: VideoScriptScene[];
+  bRoll: string[];
+  audioSuggestion: string;
+  callToAction: string;
+  editingNotes: string;
+}
+
 export interface TrendSource {
   title: string;
   url: string;
@@ -40,6 +60,7 @@ export interface TrendSource {
 
 export interface TrendInsights {
   summary: string;
+  news?: string;
   trendingHooks: string[];
   whyItWorks: string;
   referenceBreakdown?: string;
@@ -74,6 +95,7 @@ export interface DailyPost {
   format: PostFormat;
   photoGuide: PhotoGuide;
   reelIdea: ReelIdea;
+  videoScript?: VideoScript;
   storyIdeas: string[];
   carouselSlides: string[];
   trendInsights?: TrendInsights;

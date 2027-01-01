@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { CalendarDays, Bookmark, SlidersHorizontal, Sparkles } from "lucide-react";
 import {
   CURATED_DAILY_STARTERS,
@@ -31,6 +31,7 @@ import { SavedVault } from "./components/SavedVault";
 const STORAGE_CURRENT_KEY = "roshni_current_post_v1";
 const STORAGE_SAVED_KEY = "roshni_saved_posts_v1";
 const STORAGE_WEEK_KEY = "roshni_weekly_plan_v1";
+const STORAGE_DAILY_AUTO_KEY = "roshni_daily_auto_v1";
 
 function safeReadStorage<T>(key: string, fallback: T): T {
   try {
@@ -111,6 +112,8 @@ export default function App() {
   const [referenceImage, setReferenceImage] = useState<ReferenceImagePayload | null>(null);
   const [liveTrendPreview, setLiveTrendPreview] = useState<{
     brief: string;
+    news?: string;
+    githubTrends?: string;
     sources: TrendSource[];
     checkedAt: string;
   } | null>(null);
@@ -118,7 +121,7 @@ export default function App() {
     niches: Array<{ name: string; audience: string; gap: string; competition: string; opportunity: string }>;
     ideas: Array<{ title: string; format: string; hook: string; visualConcept: string; captionAngle: string; audienceTrigger: string; researchConnection: string; evidenceLabel: string }>;
     originalityNote: string;
-    research: { brief: string; sources: TrendSource[]; checkedAt: string };
+    research: { brief: string; news?: string; githubTrends?: string; sources: TrendSource[]; checkedAt: string };
   } | null>(null);
   const [isDiscoveringIdeas, setIsDiscoveringIdeas] = useState(false);
   const [weekTrendNote, setWeekTrendNote] = useState<{
@@ -132,7 +135,9 @@ export default function App() {
   const [isRemixing, setIsRemixing] = useState(false);
   const [isGeneratingWeek, setIsGeneratingWeek] = useState(false);
   const [postError, setPostError] = useState<string | null>(null);
+  const [aiNotice, setAiNotice] = useState<string | null>(null);
   const [weekError, setWeekError] = useState<string | null>(null);
+  const [weekNotice, setWeekNotice] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
   useEffect(() => {
@@ -221,9 +226,12 @@ export default function App() {
       }
       setLiveTrendPreview({
         brief: data.brief,
+        news: typeof data.news === "string" ? data.news : "",
+        githubTrends: typeof data.githubTrends === "string" ? data.githubTrends : "",
         sources: Array.isArray(data.sources) ? data.sources : [],
         checkedAt: data.checkedAt || new Date().toISOString(),
       });
+      setAiNotice(data.fallbackNotice || null);
       showToast("Live trending ideas loaded");
       return data as { brief: string; sources: TrendSource[]; checkedAt: string };
     } catch (err) {
@@ -260,10 +268,13 @@ export default function App() {
       }
       setLiveTrendPreview({
         brief: data.research.brief,
+        news: typeof data.research.news === "string" ? data.research.news : "",
+        githubTrends: typeof data.research.githubTrends === "string" ? data.research.githubTrends : "",
         sources: Array.isArray(data.research.sources) ? data.research.sources : [],
         checkedAt: data.research.checkedAt || new Date().toISOString(),
       });
       setDiscoveredIdeas(data);
+      setAiNotice(data.fallbackNotice || null);
       showToast("Live research complete — new niche and ideas discovered");
     } catch (err) {
       setPostError(err instanceof Error ? err.message : "Could not discover ideas.");
@@ -306,9 +317,12 @@ export default function App() {
       }
       setLiveTrendPreview({
         brief: trendData.brief,
+        news: typeof trendData.news === "string" ? trendData.news : "",
+        githubTrends: typeof trendData.githubTrends === "string" ? trendData.githubTrends : "",
         sources: Array.isArray(trendData.sources) ? trendData.sources : [],
         checkedAt: trendData.checkedAt || new Date().toISOString(),
       });
+      const researchNotice: string | null = trendData.fallbackNotice || null;
 
       // Step 2: Generate the post + photo guide using those live trends and any reference image
       setGenerationStage(
@@ -321,6 +335,7 @@ export default function App() {
           ...params,
           dayLabel,
           trendBrief: trendData.brief,
+          trendNews: trendData.news || "",
           trendSources: trendData.sources,
           trendCheckedAt: trendData.checkedAt,
           referenceImage: referenceImage
@@ -345,6 +360,7 @@ export default function App() {
         status: "Ready",
       };
       setCurrentPost(newPost);
+      setAiNotice(data.fallbackNotice || researchNotice);
       setActiveTab("today");
       showToast(
         referenceImage
@@ -386,6 +402,7 @@ export default function App() {
         caption: data.caption || prev.caption,
         firstComment: data.firstComment || prev.firstComment,
       }));
+      setAiNotice(data.fallbackNotice || null);
       showToast(`Remixed to ${style}`);
     } catch (err) {
       const message =
@@ -425,6 +442,7 @@ export default function App() {
         throw new Error("Empty plan returned. Please try again.");
       }
       setWeeklyPlan(items);
+      setWeekNotice(data.fallbackNotice || null);
       if (data.trendSummary) {
         setWeekTrendNote({
           summary: String(data.trendSummary),
@@ -499,23 +517,56 @@ export default function App() {
     });
   };
 
+  // Once per day, when the app opens: run live trend research first, then
+  // generate today's post automatically. Manual buttons still work as before.
+  const dailyAutoRanRef = useRef(false);
+  useEffect(() => {
+    if (dailyAutoRanRef.current) return;
+    dailyAutoRanRef.current = true;
+    const today = new Date().toLocaleDateString("en-CA");
+    try {
+      if (localStorage.getItem(STORAGE_DAILY_AUTO_KEY) === today) return;
+      // Mark before running so a retry/reload does not start the same run twice.
+      localStorage.setItem(STORAGE_DAILY_AUTO_KEY, today);
+    } catch {
+      // If storage is blocked, still run once for this app open.
+    }
+    setActiveTab("today");
+    void handleGeneratePost({
+      niche: currentPost.niche,
+      language: currentPost.language,
+      mood: currentPost.mood,
+      format: currentPost.format,
+      customTopic: "",
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   return (
-    <div className="min-h-screen bg-[#fafafa] text-[#141416] flex flex-col">
-      {/* Strict 3-Zone Top Bar Contract */}
-      <header className="sticky top-0 z-30 bg-[#fafafa]/95 backdrop-blur-sm border-b border-[#e4e4e8]">
-        <div className="max-w-[1200px] mx-auto px-5 md:px-8 h-16 flex items-center justify-between gap-8">
-          {/* Zone 1: Single text element wordmark */}
+    <div className="min-h-screen text-[#16131a] flex flex-col">
+      {/* Top bar */}
+      <header className="studio-glass sticky top-0 z-30 border-b border-[#16131a]/8">
+        <div className="max-w-[1200px] mx-auto px-5 md:px-8 h-[68px] flex items-center justify-between gap-6">
           <button
             type="button"
             onClick={() => setActiveTab("today")}
-            className="font-display text-xl font-semibold tracking-[-0.02em] text-[#141416] whitespace-nowrap shrink-0 cursor-pointer"
+            className="flex items-center gap-2.5 whitespace-nowrap shrink-0 cursor-pointer group"
           >
-            Roshni Studio
+            <span className="grid place-items-center w-9 h-9 rounded-xl bg-gradient-to-br from-[#d63a60] via-[#c83254] to-[#8f1d3f] text-white shadow-[0_8px_18px_-8px_rgba(168,37,67,0.8)] transition-transform duration-200 group-hover:scale-105">
+              <Sparkles className="w-[18px] h-[18px]" />
+            </span>
+            <span className="text-left leading-none">
+              <span className="block font-display text-[21px] font-semibold tracking-[-0.025em] text-[#16131a]">
+                Roshni Studio
+              </span>
+              <span className="block text-[10px] font-medium tracking-[0.12em] uppercase text-[#8b8592] mt-1">
+                Creator studio
+              </span>
+            </span>
           </button>
 
-          {/* Zone 2: 4 concise single-line nav links */}
           <nav
-            className="hidden md:flex items-center gap-7 text-sm font-medium"
+            className="hidden md:flex items-center gap-1 p-1 rounded-full bg-white/70 border border-[#16131a]/8 shadow-[0_2px_10px_-6px_rgba(22,19,26,0.2)]"
             aria-label="Primary navigation"
           >
             {NAV_ITEMS.map((item) => {
@@ -525,10 +576,10 @@ export default function App() {
                   key={item.id}
                   type="button"
                   onClick={() => setActiveTab(item.id)}
-                  className={`py-1 whitespace-nowrap shrink-0 transition-colors cursor-pointer border-b-2 ${
+                  className={`px-4 py-2 rounded-full text-[13px] font-semibold whitespace-nowrap shrink-0 transition-all cursor-pointer ${
                     active
-                      ? "text-[#141416] border-[#c83254]"
-                      : "text-[#5c5c66] border-transparent hover:text-[#141416]"
+                      ? "bg-[#16131a] text-white shadow-[0_6px_14px_-8px_rgba(22,19,26,0.8)]"
+                      : "text-[#615c69] hover:text-[#16131a] hover:bg-white/80"
                   }`}
                 >
                   {item.label}
@@ -537,14 +588,14 @@ export default function App() {
             })}
           </nav>
 
-          {/* Zone 3: 1 primary action */}
           <div className="shrink-0">
             <button
               type="button"
               disabled={isGeneratingPost}
               onClick={handleNewRandomPost}
-              className="rounded-lg bg-[#c83254] px-4 py-2 text-xs font-semibold text-white hover:bg-[#a82543] disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              className="studio-btn-primary inline-flex items-center gap-1.5 rounded-full px-4 sm:px-5 py-2.5 text-[13px] font-semibold text-white disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer"
             >
+              <Sparkles className="w-3.5 h-3.5" />
               {isGeneratingPost ? "Generating..." : "New Post"}
             </button>
           </div>
@@ -552,7 +603,7 @@ export default function App() {
       </header>
 
       {/* Main Content Container */}
-      <main className="flex-1 w-full max-w-[1200px] mx-auto px-5 md:px-8 py-8 md:py-12 pb-24 md:pb-16">
+      <main className="flex-1 w-full max-w-[1200px] mx-auto px-5 md:px-8 py-8 md:py-14 pb-28 md:pb-20">
         {activeTab === "today" && (
           <TodayStudio
             post={currentPost}
@@ -564,6 +615,8 @@ export default function App() {
             referenceImage={referenceImage}
             errorMessage={postError}
             onDismissError={() => setPostError(null)}
+            noticeMessage={aiNotice}
+            onDismissNotice={() => setAiNotice(null)}
             onSetReferenceImage={setReferenceImage}
             onCheckTrends={handleCheckTrends}
             onDiscoverIdeas={handleDiscoverIdeas}
@@ -618,6 +671,8 @@ export default function App() {
             isGenerating={isGeneratingWeek}
             errorMessage={weekError}
             onDismissError={() => setWeekError(null)}
+            noticeMessage={weekNotice}
+            onDismissNotice={() => setWeekNotice(null)}
             onGenerateWeek={handleGenerateWeek}
             onCycleStatus={handleCycleWeekStatus}
             onOpenDayInStudio={handleOpenDayInStudio}
@@ -641,17 +696,20 @@ export default function App() {
         )}
       </main>
 
-      {/* Quiet Editorial Footer */}
-      <footer className="hidden md:block border-t border-[#e4e4e8] bg-white">
-        <div className="max-w-[1200px] mx-auto px-8 py-6 flex items-center justify-between text-xs text-[#5c5c66]">
-          <span className="font-display text-sm text-[#141416]">Roshni Studio</span>
+      {/* Quiet Footer */}
+      <footer className="hidden md:block border-t border-[#16131a]/8 bg-white/60 backdrop-blur-sm">
+        <div className="max-w-[1200px] mx-auto px-8 py-7 flex items-center justify-between text-xs text-[#615c69]">
+          <span className="flex items-center gap-2 font-display text-sm text-[#16131a]">
+            <Sparkles className="w-3.5 h-3.5 text-[#c83254]" />
+            Roshni Studio
+          </span>
           <span>Daily viral post ideas, captions, and photo card exports saved locally on your device.</span>
         </div>
       </footer>
 
-      {/* Mobile Compact Bottom Navigation (<= 56px + 64px top = well under 15% cap on tall screens) */}
+      {/* Mobile bottom navigation */}
       <nav
-        className="md:hidden fixed bottom-0 inset-x-0 z-30 bg-white border-t border-[#e4e4e8] grid grid-cols-4 h-14"
+        className="md:hidden fixed bottom-3 inset-x-3 z-30 studio-glass rounded-2xl border border-[#16131a]/8 shadow-[0_18px_40px_-18px_rgba(22,19,26,0.45)] grid grid-cols-4 p-1.5"
         aria-label="Mobile navigation"
       >
         {NAV_ITEMS.map((item) => {
@@ -662,24 +720,27 @@ export default function App() {
               key={item.id}
               type="button"
               onClick={() => setActiveTab(item.id)}
-              className={`flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium cursor-pointer ${
-                active ? "text-[#c83254]" : "text-[#5c5c66]"
+              className={`flex flex-col items-center justify-center gap-1 rounded-xl py-2 text-[11px] font-semibold transition-colors cursor-pointer ${
+                active ? "bg-[#16131a] text-white" : "text-[#615c69] hover:text-[#16131a]"
               }`}
             >
-              <Icon className="w-4 h-4" />
+              <Icon className={`w-4 h-4 ${active ? "text-[#ff8fa8]" : ""}`} />
               <span className="whitespace-nowrap">{item.id === "editor" ? "Editor" : item.id === "planner" ? "Plan" : item.label}</span>
             </button>
           );
         })}
       </nav>
 
-      {/* Subtle Toast Confirmation */}
+      {/* Toast confirmation */}
       {toast && (
         <div
           role="status"
           aria-live="polite"
-          className="fixed bottom-20 md:bottom-6 left-1/2 -translate-x-1/2 z-50 rounded-lg bg-[#141416] text-white px-4 py-2.5 text-xs font-medium shadow-lg whitespace-nowrap"
+          className="fixed bottom-24 md:bottom-8 left-1/2 -translate-x-1/2 z-50 rounded-full bg-[#16131a] text-white pl-3 pr-4 py-2.5 text-xs font-medium shadow-[0_18px_40px_-16px_rgba(22,19,26,0.7)] whitespace-nowrap flex items-center gap-2"
         >
+          <span className="grid place-items-center w-5 h-5 rounded-full bg-[#c83254]">
+            <Sparkles className="w-3 h-3" />
+          </span>
           {toast}
         </div>
       )}
