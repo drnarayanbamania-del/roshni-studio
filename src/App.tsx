@@ -86,7 +86,7 @@ const NAV_ITEMS: { id: ActiveTab; label: string; icon: typeof Sparkles }[] = [
   { id: "saved", label: "Saved", icon: Bookmark },
 ];
 
-import { apiFetch } from "./utils/api";
+import { apiFetch, readJson } from "./utils/api";
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>("today");
@@ -261,7 +261,7 @@ export default function App() {
           dayLabel: new Date().toLocaleDateString("en-IN", { weekday: "long", day: "numeric", month: "short" }),
         }),
       });
-      const data = await response.json();
+      const data = await readJson(response, "Could not check live trends right now.");
       if (!response.ok || data.error) {
         throw new Error(data.error || "Could not check live trends right now.");
       }
@@ -302,7 +302,7 @@ export default function App() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ ...params, youtubeApiKey: readYoutubeApiKey() }),
       });
-      const data = await response.json();
+      const data = await readJson(response, "Live research and idea discovery failed.");
       if (!response.ok || data.error) {
         throw new Error(data.error || "Live research and idea discovery failed.");
       }
@@ -358,7 +358,7 @@ export default function App() {
           dayLabel,
         }),
       });
-      const trendData = await trendRes.json();
+      const trendData = await readJson(trendRes, "Failed to check live trends.");
       if (!trendRes.ok || trendData.error) {
         throw new Error(trendData.error || "Failed to check live trends.");
       }
@@ -394,7 +394,7 @@ export default function App() {
             : null,
         }),
       });
-      const data = await response.json();
+      const data = await readJson(response, "Failed to generate today's post.");
       if (!response.ok || data.error) {
         throw new Error(data.error || "Failed to generate today's post.");
       }
@@ -442,7 +442,7 @@ export default function App() {
           niche: currentPost.niche,
         }),
       });
-      const data = await response.json();
+      const data = await readJson(response, "Failed to remix caption.");
       if (!response.ok || data.error) {
         throw new Error(data.error || "Failed to remix caption.");
       }
@@ -478,7 +478,7 @@ export default function App() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ ...params, dayDates }),
       });
-      const data = await response.json();
+      const data = await readJson(response, "Could not create your 7-day plan.");
       if (!response.ok || data.error) {
         throw new Error(data.error || "Could not create your 7-day plan.");
       }

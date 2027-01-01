@@ -15,7 +15,7 @@ import {
   Settings2,
   Trash2,
 } from "lucide-react";
-import { apiFetch } from "../utils/api";
+import { apiFetch, readJson } from "../utils/api";
 import {
   clearInstagramAppCredentials,
   clearInstagramConnection,
@@ -102,7 +102,7 @@ export function InstagramDesk({ defaultCaption, defaultBestTime, onShowToast }: 
   useEffect(() => {
     let cancelled = false;
     apiFetch("/api/instagram/status")
-      .then((res) => res.json())
+      .then((res) => readJson(res).catch(() => ({})))
       .then((data) => {
         if (!cancelled) setEnvConfigured(Boolean(data?.configured));
       })
@@ -159,7 +159,7 @@ export function InstagramDesk({ defaultCaption, defaultBestTime, onShowToast }: 
           appSecret: appCreds?.appSecret || "",
         }),
       });
-      const data = await res.json().catch(() => ({}));
+      const data = await readJson(res, "Could not start Instagram login.");
       if (!res.ok || !data.url) {
         throw new Error(data.error || "Could not start Instagram login.");
       }
@@ -261,7 +261,7 @@ export function InstagramDesk({ defaultCaption, defaultBestTime, onShowToast }: 
         headers: { "Content-Type": contentType },
         body: blob,
       });
-      const upData = await upRes.json().catch(() => ({}));
+      const upData = await readJson(upRes, "Media upload failed. Try again.");
       if (!upRes.ok || !upData.url) {
         throw new Error(upData.error || "Media upload failed. Try again.");
       }
@@ -299,7 +299,7 @@ export function InstagramDesk({ defaultCaption, defaultBestTime, onShowToast }: 
           shareToFeed,
         }),
       });
-      const pubData = await pubRes.json().catch(() => ({}));
+      const pubData = await readJson(pubRes, "Instagram publish failed.");
       if (!pubRes.ok || pubData.error) {
         throw new Error(pubData.error || "Instagram publish failed.");
       }
@@ -320,7 +320,7 @@ export function InstagramDesk({ defaultCaption, defaultBestTime, onShowToast }: 
       const res = await apiFetch("/api/instagram/schedules", {
         headers: { Authorization: `Bearer ${token}` },
       });
-      const data = await res.json().catch(() => ({}));
+      const data = await readJson(res, "Scheduled posts load nahi hue.");
       if (!res.ok || data.error) throw new Error(data.error || "Scheduled posts load nahi hue.");
       setScheduledJobs(Array.isArray(data.jobs) ? data.jobs : []);
     } catch (err) {
@@ -364,7 +364,7 @@ export function InstagramDesk({ defaultCaption, defaultBestTime, onShowToast }: 
           publishAt: when.toISOString(),
         }),
       });
-      const data = await res.json().catch(() => ({}));
+      const data = await readJson(res, "Schedule nahi ho paaya.");
       if (!res.ok || data.error) throw new Error(data.error || "Schedule nahi ho paaya.");
       onShowToast(
         `Scheduled for ${when.toLocaleString("en-IN", { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" })}`,
@@ -384,7 +384,7 @@ export function InstagramDesk({ defaultCaption, defaultBestTime, onShowToast }: 
         method: "DELETE",
         headers: { Authorization: `Bearer ${connection.token}` },
       });
-      const data = await res.json().catch(() => ({}));
+      const data = await readJson(res, "Delete nahi hua.");
       if (!res.ok || data.error) throw new Error(data.error || "Delete nahi hua.");
       onShowToast("Scheduled post cancelled");
       await loadScheduledJobs(connection.token);
