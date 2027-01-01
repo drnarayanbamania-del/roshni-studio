@@ -4,7 +4,7 @@
  */
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { CalendarDays, Bookmark, SlidersHorizontal, Sparkles } from "lucide-react";
+import { CalendarDays, Bookmark, Instagram, SlidersHorizontal, Sparkles } from "lucide-react";
 import {
   CURATED_DAILY_STARTERS,
   getDefaultTodayPost,
@@ -23,10 +23,12 @@ import type {
   WeekDayPlan,
 } from "./types";
 import { resizeDataUrlToPayload } from "./utils/imageUtils";
+import { consumeInstagramHash } from "./utils/instagram";
 import { TodayStudio } from "./components/TodayStudio";
 import { PhotoEditor } from "./components/PhotoEditor";
 import { WeeklyPlanner } from "./components/WeeklyPlanner";
 import { SavedVault } from "./components/SavedVault";
+import { InstagramDesk } from "./components/InstagramDesk";
 
 const STORAGE_CURRENT_KEY = "roshni_current_post_v1";
 const STORAGE_SAVED_KEY = "roshni_saved_posts_v1";
@@ -78,6 +80,7 @@ const NAV_ITEMS: { id: ActiveTab; label: string; icon: typeof Sparkles }[] = [
   { id: "today", label: "Today", icon: Sparkles },
   { id: "editor", label: "Photo Editor", icon: SlidersHorizontal },
   { id: "planner", label: "Weekly Plan", icon: CalendarDays },
+  { id: "instagram", label: "Instagram", icon: Instagram },
   { id: "saved", label: "Saved", icon: Bookmark },
 ];
 
@@ -191,6 +194,30 @@ export default function App() {
       setToast((prev) => (prev === message ? null : prev));
     }, 2400);
   };
+
+  // Pick up the Instagram login result that the server sends in the URL hash.
+  useEffect(() => {
+    const result = consumeInstagramHash();
+    if (!result) return;
+    setActiveTab("instagram");
+    if (result.status === "connected") {
+      showToast(
+        result.connection.username
+          ? `Instagram connected as @${result.connection.username}`
+          : "Instagram connected",
+      );
+    } else {
+      showToast(result.message);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const instagramCaption = useMemo(() => {
+    const tags = currentPost.hashtags
+      .map((tag) => (tag.startsWith("#") ? tag : `#${tag}`))
+      .filter(Boolean);
+    return `${currentPost.caption}${tags.length ? `\n\n${tags.join(" ")}` : ""}`.trim();
+  }, [currentPost.caption, currentPost.hashtags]);
 
   const isCurrentSaved = useMemo(
     () => savedPosts.some((p) => p.id === currentPost.id),
@@ -679,6 +706,10 @@ export default function App() {
           />
         )}
 
+        {activeTab === "instagram" && (
+          <InstagramDesk defaultCaption={instagramCaption} onShowToast={showToast} />
+        )}
+
         {activeTab === "saved" && (
           <SavedVault
             savedPosts={savedPosts}
@@ -709,7 +740,7 @@ export default function App() {
 
       {/* Mobile bottom navigation */}
       <nav
-        className="md:hidden fixed bottom-3 inset-x-3 z-30 studio-glass rounded-2xl border border-[#16131a]/8 shadow-[0_18px_40px_-18px_rgba(22,19,26,0.45)] grid grid-cols-4 p-1.5"
+        className="md:hidden fixed bottom-3 inset-x-3 z-30 studio-glass rounded-2xl border border-[#16131a]/8 shadow-[0_18px_40px_-18px_rgba(22,19,26,0.45)] grid grid-cols-5 p-1.5"
         aria-label="Mobile navigation"
       >
         {NAV_ITEMS.map((item) => {
@@ -725,7 +756,7 @@ export default function App() {
               }`}
             >
               <Icon className={`w-4 h-4 ${active ? "text-[#ff8fa8]" : ""}`} />
-              <span className="whitespace-nowrap">{item.id === "editor" ? "Editor" : item.id === "planner" ? "Plan" : item.label}</span>
+              <span className="whitespace-nowrap">{item.id === "editor" ? "Editor" : item.id === "planner" ? "Plan" : item.id === "instagram" ? "Insta" : item.label}</span>
             </button>
           );
         })}

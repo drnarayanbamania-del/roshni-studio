@@ -6,7 +6,7 @@ export type PostFormat = "Photo Post" | "Reel" | "Carousel" | "Story Series";
 
 export type PostStatus = "Idea" | "Ready" | "Posted";
 
-export type ActiveTab = "today" | "editor" | "planner" | "saved";
+export type ActiveTab = "today" | "editor" | "planner" | "instagram" | "saved";
 
 export interface PhotoAsset {
   key: PhotoKey;

@@ -18,3 +18,9 @@ services:
         value: openrouter/free
       - key: OPENROUTER_RESEARCH_MODEL
         sync: false
+      - key: INSTAGRAM_APP_ID
+        sync: false
+      - key: INSTAGRAM_APP_SECRET
+        sync: false
+      - key: INSTAGRAM_REDIRECT_URI
+        value: https://roshni-studio-api.onrender.com/api/instagram/oauth/callback

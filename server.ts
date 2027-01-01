@@ -2,7 +2,9 @@ import dotenv from "dotenv";
 import express from "express";
 import cors from "cors";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { GoogleGenAI } from "@google/genai";
 
@@ -439,6 +441,7 @@ async function runOpenRouterResearch(
             },
           ],
           reasoning: { effort: "low" },
+          max_output_tokens: 8000,
         }),
         signal: AbortSignal.timeout(140_000),
       });
@@ -486,6 +489,16 @@ async function runOpenRouterResearch(
     for (const src of extractUrlsFromText(brief)) addSource(src.url, src.title);
 
     if (!brief) {
+      console.warn(
+        "[OpenRouter research] empty response:",
+        JSON.stringify({
+          model: data?.model,
+          status: data?.status,
+          incomplete: data?.incomplete_details,
+          items: (Array.isArray(data?.output) ? data.output : []).map((i: any) => i?.type),
+          usage: data?.usage,
+        }).slice(0, 700),
+      );
       lastError = "OpenRouter returned an empty response.";
       continue;
     }
@@ -1163,6 +1176,364 @@ For each day, choose photoKey from: "cafe", "street", "ethnic", "morning", "suns
     logServerError("generate-week error", error);
     const { status, message } = parseGeminiError(error);
     res.status(status).json({ error: message });
+  }
+});
+
+/* ----------------------------- Instagram auto-publish ----------------------------- */
+// Uses the Instagram API with Instagram Login (Business Login for Instagram).
+// The access token stays in the user's browser (localStorage); the server only
+// exchanges the login code and proxies publish calls to graph.instagram.com.
+const IG_GRAPH_VERSION = (process.env.INSTAGRAM_API_VERSION || "v27.0").trim();
+const IG_GRAPH_BASE = `https://graph.instagram.com/${IG_GRAPH_VERSION}`;
+const IG_SCOPES = "instagram_business_basic,instagram_business_content_publish";
+const igOauthStates = new Map<string, number>();
+const IG_TEMP_DIR = path.join(os.tmpdir(), "roshni-ig-media");
+const IG_EXT_BY_MIME: Record<string, string> = {
+  "image/jpeg": "jpg",
+  "image/png": "png",
+  "video/mp4": "mp4",
+  "video/quicktime": "mov",
+};
+const IG_MIME_BY_EXT: Record<string, string> = {
+  jpg: "image/jpeg",
+  png: "image/png",
+  mp4: "video/mp4",
+  mov: "video/quicktime",
+};
+
+function isInstagramConfigured(): boolean {
+  return Boolean(process.env.INSTAGRAM_APP_ID && process.env.INSTAGRAM_APP_SECRET);
+}
+
+function requestBaseUrl(req: express.Request): string {
+  const proto = String(req.headers["x-forwarded-proto"] || req.protocol || "https")
+    .split(",")[0]
+    .trim();
+  return `${proto}://${req.get("host")}`;
+}
+
+function instagramRedirectUri(req: express.Request): string {
+  const explicit = (process.env.INSTAGRAM_REDIRECT_URI || "").trim();
+  if (explicit) return explicit;
+  return `${requestBaseUrl(req)}/api/instagram/oauth/callback`;
+}
+
+function frontendBaseUrl(req: express.Request): string {
+  const explicit = (process.env.APP_URL || "").trim();
+  if (explicit) return explicit.replace(/\/+$/, "");
+  return requestBaseUrl(req);
+}
+
+app.get("/api/instagram/status", (_req, res) => {
+  res.json({ configured: isInstagramConfigured() });
+});
+
+app.get("/api/instagram/oauth/start", (req, res) => {
+  if (!isInstagramConfigured()) {
+    res
+      .status(400)
+      .json({ error: "Instagram connect is not configured yet. Add INSTAGRAM_APP_ID and INSTAGRAM_APP_SECRET on the server." });
+    return;
+  }
+  const now = Date.now();
+  for (const [key, exp] of igOauthStates) {
+    if (exp < now) igOauthStates.delete(key);
+  }
+  const state = crypto.randomBytes(16).toString("hex");
+  igOauthStates.set(state, now + 10 * 60 * 1000);
+  const params = new URLSearchParams({
+    client_id: String(process.env.INSTAGRAM_APP_ID),
+    redirect_uri: instagramRedirectUri(req),
+    response_type: "code",
+    scope: IG_SCOPES,
+    state,
+  });
+  res.redirect(`https://www.instagram.com/oauth/authorize?${params.toString()}`);
+});
+
+app.get("/api/instagram/oauth/callback", async (req, res) => {
+  const base = frontendBaseUrl(req);
+  const fail = (message: string) => {
+    const frag = new URLSearchParams({ instagram: "error", message: message.slice(0, 240) });
+    res.redirect(`${base}/#${frag.toString()}`);
+  };
+  try {
+    const { code, state, error, error_description: errorDescription } = req.query;
+    if (error) {
+      fail(String(errorDescription || error));
+      return;
+    }
+    if (!isInstagramConfigured()) {
+      fail("Instagram connect is not configured on the server.");
+      return;
+    }
+    if (typeof code !== "string" || !code) {
+      fail("Instagram did not return an authorization code.");
+      return;
+    }
+    if (typeof state !== "string" || !igOauthStates.has(state)) {
+      fail("Instagram login link expired. Please try connecting again.");
+      return;
+    }
+    igOauthStates.delete(state);
+
+    const cleanCode = code.replace(/#_$/, "");
+    const redirectUri = instagramRedirectUri(req);
+    const clientId = String(process.env.INSTAGRAM_APP_ID);
+    const clientSecret = String(process.env.INSTAGRAM_APP_SECRET);
+
+    // 1. Exchange code for a short-lived token (valid 1 hour).
+    const shortRes = await fetch("https://api.instagram.com/oauth/access_token", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        client_id: clientId,
+        client_secret: clientSecret,
+        grant_type: "authorization_code",
+        redirect_uri: redirectUri,
+        code: cleanCode,
+      }),
+      signal: AbortSignal.timeout(20_000),
+    });
+    const shortData = await shortRes.json().catch(() => ({} as any));
+    if (!shortRes.ok || !shortData?.access_token) {
+      throw new Error(shortData?.error_message || shortData?.error?.message || "Could not get an Instagram access token.");
+    }
+
+    // 2. Exchange it for a long-lived token (valid 60 days).
+    let token = String(shortData.access_token);
+    let expiresInSec = 3600;
+    try {
+      const longParams = new URLSearchParams({
+        grant_type: "ig_exchange_token",
+        client_secret: clientSecret,
+        access_token: token,
+      });
+      const longRes = await fetch(`https://graph.instagram.com/access_token?${longParams.toString()}`, {
+        signal: AbortSignal.timeout(20_000),
+      });
+      const longData = await longRes.json().catch(() => ({} as any));
+      if (longRes.ok && longData?.access_token) {
+        token = String(longData.access_token);
+        expiresInSec = Number(longData.expires_in || 5184000);
+      }
+    } catch {
+      // Keep the short-lived token if the long-lived exchange fails.
+    }
+
+    // 3. Read the Instagram username and user id.
+    let username = "";
+    let userId = String(shortData?.user_id || "");
+    try {
+      const meRes = await fetch(`${IG_GRAPH_BASE}/me?fields=user_id,username`, {
+        headers: { Authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(20_000),
+      });
+      const me = await meRes.json().catch(() => ({} as any));
+      if (meRes.ok) {
+        username = String(me?.username || "");
+        userId = String(me?.user_id || me?.id || userId);
+      }
+    } catch {
+      // Username is optional; publishing can still resolve the id from the token.
+    }
+
+    const frag = new URLSearchParams({
+      instagram: "connected",
+      ig_token: token,
+      ig_user_id: userId,
+      ig_username: username,
+      ig_expires: String(Date.now() + expiresInSec * 1000),
+    });
+    res.redirect(`${base}/#${frag.toString()}`);
+  } catch (err) {
+    logServerError("instagram oauth error", err);
+    fail(err instanceof Error ? err.message : "Instagram connect failed. Please try again.");
+  }
+});
+
+// Temporary public hosting for the media file that Instagram fetches while publishing.
+app.post(
+  "/api/instagram/upload",
+  express.raw({ type: Object.keys(IG_EXT_BY_MIME), limit: "310mb" }),
+  (req, res) => {
+    try {
+      const contentType = String(req.headers["content-type"] || "")
+        .split(";")[0]
+        .trim()
+        .toLowerCase();
+      const ext = IG_EXT_BY_MIME[contentType];
+      if (!ext) {
+        res.status(400).json({ error: "Unsupported file type. Use JPEG/PNG for photos or MP4/MOV for Reels." });
+        return;
+      }
+      const buf = req.body as Buffer;
+      if (!Buffer.isBuffer(buf) || buf.length === 0) {
+        res.status(400).json({ error: "No file received." });
+        return;
+      }
+      if (buf.length > 310 * 1024 * 1024) {
+        res.status(400).json({ error: "File is too large. Instagram allows up to 300 MB for Reels and 8 MB for photos." });
+        return;
+      }
+      fs.mkdirSync(IG_TEMP_DIR, { recursive: true });
+      for (const f of fs.readdirSync(IG_TEMP_DIR)) {
+        const fp = path.join(IG_TEMP_DIR, f);
+        try {
+          if (Date.now() - fs.statSync(fp).mtimeMs > 2 * 60 * 60 * 1000) fs.unlinkSync(fp);
+        } catch {
+          // Ignore cleanup errors.
+        }
+      }
+      const name = `${crypto.randomUUID()}.${ext}`;
+      fs.writeFileSync(path.join(IG_TEMP_DIR, name), buf);
+      res.json({ url: `${requestBaseUrl(req)}/api/instagram/media/${name}` });
+    } catch (err) {
+      logServerError("instagram upload error", err);
+      res.status(500).json({ error: "Could not store the file. Please try again." });
+    }
+  },
+);
+
+app.get("/api/instagram/media/:file", (req, res) => {
+  const file = String(req.params.file || "");
+  const match = /^[a-f0-9-]+\.(jpg|png|mp4|mov)$/i.exec(file);
+  if (!match) {
+    res.status(400).json({ error: "Invalid media id." });
+    return;
+  }
+  const fp = path.join(IG_TEMP_DIR, file);
+  if (!fs.existsSync(fp)) {
+    res.status(404).json({ error: "Media not found or expired." });
+    return;
+  }
+  res.setHeader("Content-Type", IG_MIME_BY_EXT[match[1].toLowerCase()]);
+  res.setHeader("Cache-Control", "no-store");
+  fs.createReadStream(fp).pipe(res);
+});
+
+app.post("/api/instagram/publish", async (req, res) => {
+  try {
+    const {
+      token: rawToken,
+      igUserId: rawUserId,
+      kind = "photo",
+      mediaUrl,
+      caption = "",
+      altText = "",
+      shareToFeed = true,
+    } = req.body ?? {};
+    const token = String(rawToken || "").trim();
+    if (!token) {
+      res.status(401).json({ error: "Connect your Instagram account first." });
+      return;
+    }
+    const cleanMedia = String(mediaUrl || "").trim();
+    if (!isSafeHttpUrl(cleanMedia) || !cleanMedia.startsWith("https://")) {
+      res.status(400).json({ error: "A public HTTPS media URL is required. Upload the file first." });
+      return;
+    }
+    const cleanCaption = String(caption || "").slice(0, 2200);
+    const cleanAlt = String(altText || "")
+      .replace(/[<>]/g, "")
+      .trim()
+      .slice(0, 1000);
+    const isReel = kind === "reel";
+    const authHeaders = { Authorization: `Bearer ${token}` };
+
+    let igUserId = String(rawUserId || "").trim();
+    if (!igUserId) {
+      const meRes = await fetch(`${IG_GRAPH_BASE}/me?fields=user_id,username`, {
+        headers: authHeaders,
+        signal: AbortSignal.timeout(20_000),
+      });
+      const me = await meRes.json().catch(() => ({} as any));
+      if (!meRes.ok || !(me?.user_id || me?.id)) {
+        throw new Error(me?.error?.message || "Could not read the Instagram account for this token.");
+      }
+      igUserId = String(me.user_id || me.id);
+    }
+
+    // 1. Create the media container.
+    const containerParams = new URLSearchParams();
+    if (isReel) {
+      containerParams.set("media_type", "REELS");
+      containerParams.set("video_url", cleanMedia);
+      containerParams.set("share_to_feed", String(Boolean(shareToFeed)));
+      if (cleanCaption) containerParams.set("caption", cleanCaption);
+    } else {
+      containerParams.set("image_url", cleanMedia);
+      if (cleanCaption) containerParams.set("caption", cleanCaption);
+      if (cleanAlt) containerParams.set("alt_text", cleanAlt);
+    }
+    const createRes = await fetch(`${IG_GRAPH_BASE}/${igUserId}/media`, {
+      method: "POST",
+      headers: { ...authHeaders, "Content-Type": "application/x-www-form-urlencoded" },
+      body: containerParams,
+      signal: AbortSignal.timeout(60_000),
+    });
+    const created = await createRes.json().catch(() => ({} as any));
+    const containerId = created?.id;
+    if (!createRes.ok || !containerId) {
+      throw new Error(created?.error?.message || "Instagram refused to create the media container.");
+    }
+
+    // 2. Wait until Instagram finishes processing the container.
+    let statusCode = "";
+    let statusMessage = "";
+    const deadline = Date.now() + (isReel ? 110_000 : 30_000);
+    while (Date.now() < deadline) {
+      const stRes = await fetch(`${IG_GRAPH_BASE}/${containerId}?fields=status_code,status`, {
+        headers: authHeaders,
+        signal: AbortSignal.timeout(15_000),
+      });
+      const st = await stRes.json().catch(() => ({} as any));
+      statusCode = String(st?.status_code || "");
+      statusMessage = String(st?.status || "");
+      if (statusCode === "FINISHED") break;
+      if (statusCode === "ERROR" || statusCode === "EXPIRED") {
+        throw new Error(statusMessage || `Instagram could not process the ${isReel ? "video" : "photo"}.`);
+      }
+      if (!stRes.ok) {
+        throw new Error(st?.error?.message || "Could not check the Instagram upload status.");
+      }
+      await new Promise((resolve) => setTimeout(resolve, 3000));
+    }
+    if (statusCode !== "FINISHED") {
+      throw new Error("Instagram is still processing the upload. Wait a minute and try again.");
+    }
+
+    // 3. Publish the container.
+    const pubRes = await fetch(`${IG_GRAPH_BASE}/${igUserId}/media_publish`, {
+      method: "POST",
+      headers: { ...authHeaders, "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ creation_id: String(containerId) }),
+      signal: AbortSignal.timeout(60_000),
+    });
+    const pub = await pubRes.json().catch(() => ({} as any));
+    const mediaId = pub?.id;
+    if (!pubRes.ok || !mediaId) {
+      throw new Error(pub?.error?.message || "Instagram could not publish the post.");
+    }
+
+    // 4. Read the public post link (best effort).
+    let permalink = "";
+    try {
+      const plRes = await fetch(`${IG_GRAPH_BASE}/${mediaId}?fields=permalink`, {
+        headers: authHeaders,
+        signal: AbortSignal.timeout(10_000),
+      });
+      const pl = await plRes.json().catch(() => ({} as any));
+      if (plRes.ok && typeof pl?.permalink === "string") permalink = pl.permalink;
+    } catch {
+      // Permalink is optional.
+    }
+
+    res.json({ id: String(mediaId), permalink });
+  } catch (error) {
+    logServerError("instagram publish error", error);
+    const message = error instanceof Error ? error.message : "Instagram publish failed.";
+    res.status(502).json({ error: message.slice(0, 300) });
   }
 });
 

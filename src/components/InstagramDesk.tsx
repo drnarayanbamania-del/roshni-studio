@@ -1,0 +1,440 @@
+import { useEffect, useRef, useState } from "react";
+import {
+  Camera,
+  CheckCircle2,
+  ExternalLink,
+  Film,
+  Instagram,
+  Link2,
+  LogOut,
+  RefreshCw,
+  Send,
+} from "lucide-react";
+import { apiFetch, apiUrl } from "../utils/api";
+import {
+  clearInstagramConnection,
+  prepareInstagramPhoto,
+  readInstagramConnection,
+  type InstagramConnection,
+} from "../utils/instagram";
+
+interface InstagramDeskProps {
+  defaultCaption: string;
+  onShowToast: (message: string) => void;
+}
+
+type PublishMode = "photo" | "reel";
+
+export function InstagramDesk({ defaultCaption, onShowToast }: InstagramDeskProps) {
+  const [connection, setConnection] = useState<InstagramConnection | null>(() =>
+    readInstagramConnection(),
+  );
+  const [configured, setConfigured] = useState<boolean | null>(null);
+  const [mode, setMode] = useState<PublishMode>("photo");
+  const [file, setFile] = useState<File | null>(null);
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const [videoUrl, setVideoUrl] = useState("");
+  const [caption, setCaption] = useState(defaultCaption);
+  const [altText, setAltText] = useState("");
+  const [shareToFeed, setShareToFeed] = useState(true);
+  const [stage, setStage] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [result, setResult] = useState<{ id: string; permalink: string } | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const busy = stage !== null;
+
+  useEffect(() => {
+    let cancelled = false;
+    apiFetch("/api/instagram/status")
+      .then((res) => res.json())
+      .then((data) => {
+        if (!cancelled) setConfigured(Boolean(data?.configured));
+      })
+      .catch(() => {
+        if (!cancelled) setConfigured(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!file) {
+      setPreviewUrl(null);
+      return;
+    }
+    const url = URL.createObjectURL(file);
+    setPreviewUrl(url);
+    return () => URL.revokeObjectURL(url);
+  }, [file]);
+
+  const expired =
+    connection?.expiresAt ? connection.expiresAt > 0 && connection.expiresAt < Date.now() : false;
+
+  const handleConnect = () => {
+    // Full page navigation is required because Instagram shows its own login page.
+    window.location.href = apiUrl("/api/instagram/oauth/start");
+  };
+
+  const handleDisconnect = () => {
+    clearInstagramConnection();
+    setConnection(null);
+    setResult(null);
+    onShowToast("Instagram disconnected");
+  };
+
+  const handlePickFile = (picked: File | null) => {
+    setError(null);
+    setResult(null);
+    if (!picked) {
+      setFile(null);
+      return;
+    }
+    if (mode === "photo" && !picked.type.startsWith("image/")) {
+      setError("Photo post ke liye ek image file choose karo (JPG/PNG).");
+      return;
+    }
+    if (mode === "reel" && !/^video\/(mp4|quicktime)$/i.test(picked.type)) {
+      setError("Reel ke liye MP4 ya MOV video choose karo.");
+      return;
+    }
+    setFile(picked);
+  };
+
+  const handleSwitchMode = (next: PublishMode) => {
+    setMode(next);
+    setFile(null);
+    setAltText("");
+    setError(null);
+    setResult(null);
+    if (fileInputRef.current) fileInputRef.current.value = "";
+  };
+
+  const handlePublish = async () => {
+    setError(null);
+    setResult(null);
+    if (!connection?.token) {
+      setError("Pehle Instagram account connect karo.");
+      return;
+    }
+    if (!caption.trim()) {
+      setError("Caption likho ya 'Use today's caption' dabao.");
+      return;
+    }
+    try {
+      let mediaUrl = "";
+      if (file) {
+        let blob: Blob = file;
+        let contentType = file.type;
+        if (mode === "photo") {
+          setStage("Preparing your photo (JPEG)...");
+          blob = await prepareInstagramPhoto(file);
+          contentType = "image/jpeg";
+        }
+        setStage("Uploading media...");
+        const upRes = await apiFetch("/api/instagram/upload", {
+          method: "POST",
+          headers: { "Content-Type": contentType },
+          body: blob,
+        });
+        const upData = await upRes.json().catch(() => ({}));
+        if (!upRes.ok || !upData.url) {
+          throw new Error(upData.error || "Media upload failed. Try again.");
+        }
+        mediaUrl = String(upData.url);
+      } else if (mode === "reel" && videoUrl.trim()) {
+        mediaUrl = videoUrl.trim();
+      } else {
+        throw new Error(
+          mode === "photo"
+            ? "Photo choose karo jo post karni hai."
+            : "Reel ke liye video file choose karo ya public video URL paste karo.",
+        );
+      }
+
+      setStage(
+        mode === "photo"
+          ? "Publishing photo to Instagram..."
+          : "Publishing Reel to Instagram (video processing can take a minute)...",
+      );
+      const pubRes = await apiFetch("/api/instagram/publish", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          token: connection.token,
+          igUserId: connection.userId,
+          kind: mode,
+          mediaUrl,
+          caption: caption.trim(),
+          altText: mode === "photo" ? altText.trim() : "",
+          shareToFeed,
+        }),
+      });
+      const pubData = await pubRes.json().catch(() => ({}));
+      if (!pubRes.ok || pubData.error) {
+        throw new Error(pubData.error || "Instagram publish failed.");
+      }
+      setResult({ id: String(pubData.id || ""), permalink: String(pubData.permalink || "") });
+      onShowToast(mode === "photo" ? "Photo published to Instagram" : "Reel published to Instagram");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Instagram publish failed.");
+    } finally {
+      setStage(null);
+    }
+  };
+
+  return (
+    <section className="space-y-6">
+      <div className="studio-card p-6 md:p-8">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div>
+            <p className="studio-eyebrow">Auto publish</p>
+            <h1 className="font-display text-[30px] md:text-[36px] leading-[1.05] font-semibold tracking-[-0.03em] text-[#16131a]">
+              Instagram Desk
+            </h1>
+            <p className="mt-2 text-sm text-[#615c69] max-w-[560px]">
+              Apne Instagram Business/Creator account ko connect karo, photo ya Reel upload karo,
+              aur caption ke saath seedha Instagram par publish karo.
+            </p>
+          </div>
+          <span className="grid place-items-center w-11 h-11 rounded-2xl bg-gradient-to-br from-[#f9ce34] via-[#ee2a7b] to-[#6228d7] text-white">
+            <Instagram className="w-5 h-5" />
+          </span>
+        </div>
+
+        <div className="mt-6 rounded-2xl border border-[#16131a]/8 bg-white/70 p-4 md:p-5">
+          {connection ? (
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <span className="grid place-items-center w-10 h-10 rounded-full bg-[#16131a] text-white">
+                  <Instagram className="w-4 h-4" />
+                </span>
+                <div>
+                  <p className="text-sm font-semibold text-[#16131a]">
+                    {connection.username ? `@${connection.username}` : "Instagram"} connected
+                  </p>
+                  <p className="text-xs text-[#615c69]">
+                    {expired
+                      ? "Token expired — reconnect karo."
+                      : connection.expiresAt
+                        ? `Token valid till ${new Date(connection.expiresAt).toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric" })}`
+                        : "Account connected"}
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <button type="button" onClick={handleConnect} className="studio-btn-ghost inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-xs font-semibold cursor-pointer">
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  Reconnect
+                </button>
+                <button type="button" onClick={handleDisconnect} className="studio-btn-ghost inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-xs font-semibold cursor-pointer">
+                  <LogOut className="w-3.5 h-3.5" />
+                  Disconnect
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <p className="text-sm font-semibold text-[#16131a]">Instagram account not connected</p>
+                <p className="text-xs text-[#615c69] mt-1">
+                  Connect karte hi login page khulega. Login ke baad account yahi jud jaayega.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={handleConnect}
+                disabled={configured === false}
+                className="studio-btn-primary inline-flex items-center gap-2 rounded-full px-5 py-2.5 text-sm font-semibold text-white disabled:opacity-50 cursor-pointer"
+              >
+                <Link2 className="w-4 h-4" />
+                Connect Instagram
+              </button>
+            </div>
+          )}
+
+          {configured === false && (
+            <div className="mt-4 rounded-xl border border-amber-300/60 bg-amber-50/80 p-4 text-xs text-amber-900 leading-relaxed">
+              <p className="font-semibold mb-1">Server par Instagram app setup baaki hai.</p>
+              <ol className="list-decimal pl-4 space-y-1">
+                <li>
+                  developers.facebook.com → Create App → product "Instagram" (Business Login for
+                  Instagram) add karo.
+                </li>
+                <li>
+                  OAuth Redirect URI daalo: <code className="break-all">https://roshni-studio-api.onrender.com/api/instagram/oauth/callback</code>
+                </li>
+                <li>
+                  App ID aur App Secret ko Render environment me <code>INSTAGRAM_APP_ID</code> aur{" "}
+                  <code>INSTAGRAM_APP_SECRET</code> ke roop me save karo.
+                </li>
+                <li>
+                  Apna Instagram account app me Instagram Tester ke roop me add karo aur invite
+                  accept karo (Instagram app → Settings → Website permissions → Apps and websites).
+                </li>
+              </ol>
+            </div>
+          )}
+        </div>
+      </div>
+
+      <div className="studio-card p-6 md:p-8 space-y-5">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => handleSwitchMode("photo")}
+            className={`inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-[13px] font-semibold cursor-pointer transition-colors ${
+              mode === "photo" ? "bg-[#16131a] text-white" : "bg-white/70 text-[#615c69] border border-[#16131a]/8"
+            }`}
+          >
+            <Camera className="w-3.5 h-3.5" />
+            Photo Post
+          </button>
+          <button
+            type="button"
+            onClick={() => handleSwitchMode("reel")}
+            className={`inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-[13px] font-semibold cursor-pointer transition-colors ${
+              mode === "reel" ? "bg-[#16131a] text-white" : "bg-white/70 text-[#615c69] border border-[#16131a]/8"
+            }`}
+          >
+            <Film className="w-3.5 h-3.5" />
+            Reel
+          </button>
+        </div>
+
+        <div className="grid gap-5 md:grid-cols-2">
+          <div className="space-y-3">
+            <label className="block text-xs font-semibold uppercase tracking-[0.12em] text-[#8b8592]">
+              {mode === "photo" ? "Photo file (JPG/PNG)" : "Reel video (MP4/MOV)"}
+            </label>
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept={mode === "photo" ? "image/*" : "video/mp4,video/quicktime"}
+              onChange={(e) => handlePickFile(e.target.files?.[0] || null)}
+              className="studio-field w-full rounded-xl px-4 py-3 text-sm text-[#16131a] file:mr-3 file:rounded-full file:border-0 file:bg-[#16131a] file:px-3 file:py-1.5 file:text-xs file:font-semibold file:text-white"
+            />
+            {mode === "photo" && previewUrl && (
+              <img
+                src={previewUrl}
+                alt="Selected photo"
+                className="w-full max-h-[320px] object-cover rounded-2xl border border-[#16131a]/8"
+              />
+            )}
+            {mode === "reel" && file && (
+              <p className="text-xs text-[#615c69] break-all">
+                {file.name} · {(file.size / (1024 * 1024)).toFixed(1)} MB
+              </p>
+            )}
+            {mode === "reel" && (
+              <div>
+                <label className="block text-xs font-semibold uppercase tracking-[0.12em] text-[#8b8592] mb-1.5">
+                  Ya public video URL (MP4)
+                </label>
+                <input
+                  type="url"
+                  value={videoUrl}
+                  onChange={(e) => setVideoUrl(e.target.value)}
+                  placeholder="https://.../reel.mp4"
+                  className="studio-field w-full rounded-xl px-4 py-3 text-sm text-[#16131a]"
+                />
+                <p className="mt-1.5 text-[11px] text-[#8b8592]">
+                  Video file choose karoge to URL ki zarurat nahi.
+                </p>
+              </div>
+            )}
+            {mode === "photo" && (
+              <div>
+                <label className="block text-xs font-semibold uppercase tracking-[0.12em] text-[#8b8592] mb-1.5">
+                  Alt text (optional)
+                </label>
+                <input
+                  type="text"
+                  value={altText}
+                  onChange={(e) => setAltText(e.target.value)}
+                  placeholder="Photo me kya dikh raha hai"
+                  className="studio-field w-full rounded-xl px-4 py-3 text-sm text-[#16131a]"
+                />
+              </div>
+            )}
+            {mode === "reel" && (
+              <label className="flex items-center gap-2 text-sm text-[#16131a] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={shareToFeed}
+                  onChange={(e) => setShareToFeed(e.target.checked)}
+                  className="accent-[#c83254]"
+                />
+                Feed par bhi dikhao (share to feed)
+              </label>
+            )}
+          </div>
+
+          <div className="space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <label className="block text-xs font-semibold uppercase tracking-[0.12em] text-[#8b8592]">
+                Caption
+              </label>
+              <button
+                type="button"
+                onClick={() => setCaption(defaultCaption)}
+                className="text-xs font-semibold text-[#c83254] hover:underline cursor-pointer"
+              >
+                Use today's caption
+              </button>
+            </div>
+            <textarea
+              value={caption}
+              onChange={(e) => setCaption(e.target.value)}
+              rows={9}
+              maxLength={2200}
+              placeholder="Apna caption yahan likho..."
+              className="studio-field w-full rounded-xl px-4 py-3 text-sm text-[#16131a] leading-relaxed"
+            />
+            <p className="text-[11px] text-[#8b8592] text-right">{caption.length}/2200</p>
+          </div>
+        </div>
+
+        {error && (
+          <div className="rounded-xl border border-red-300/60 bg-red-50/80 px-4 py-3 text-sm text-red-800">
+            {error}
+          </div>
+        )}
+
+        {result && (
+          <div className="rounded-xl border border-emerald-300/60 bg-emerald-50/80 px-4 py-3 text-sm text-emerald-900 flex flex-wrap items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 shrink-0" />
+            <span>Instagram par publish ho gaya.</span>
+            {result.permalink && (
+              <a
+                href={result.permalink}
+                target="_blank"
+                rel="noreferrer"
+                className="font-semibold underline inline-flex items-center gap-1"
+              >
+                Post kholo
+                <ExternalLink className="w-3.5 h-3.5" />
+              </a>
+            )}
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center gap-3">
+          <button
+            type="button"
+            onClick={handlePublish}
+            disabled={busy || !connection}
+            className="studio-btn-primary inline-flex items-center gap-2 rounded-full px-5 py-2.5 text-sm font-semibold text-white disabled:opacity-60 cursor-pointer"
+          >
+            <Send className="w-4 h-4" />
+            {busy ? stage : mode === "photo" ? "Publish Photo" : "Publish Reel"}
+          </button>
+          <span className="text-xs text-[#615c69]">
+            Instagram Business/Creator account chahiye. Ek post ko publish hone me kuch seconds lagte hain.
+          </span>
+        </div>
+      </div>
+    </section>
+  );
+}
